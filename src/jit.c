@@ -1,0 +1,905 @@
+/* Native block linker. Only fixed eZ80 fragments and typed constants
+ * enter the cache. Guest jump targets always stay guest addresses. */
+#include "mem.h"
+#include <stdint.h>
+#include <string.h>
+
+#if JIT
+typedef struct {
+    uint16_t offset;
+    uint8_t bytes, width:3, cycles:5;
+} Part;
+_Static_assert(sizeof(Part)==4,"relative eZ80 descriptor layout");
+extern const uint8_t fast_dispatch[];
+extern const Part jit_parts[261];
+extern uint8_t *jit_ops[256];
+extern uint8_t jit_next[],jit_done[],jit_lea[];
+enum { SLOTS=12, BYTES=160, CHILD=128 };
+#if CHAIN
+/* Continuations and their parents are always invalidated together.
+ * No persistent pointer can refer to a slot owned by a different PC. */
+uint8_t jit_chain[SLOTS][CHILD];
+/* Low word is the guest PC. Bit 16 records the observed direction.
+ * Sample only between dispatches. A remap can drop this hint. */
+#if RAMJIT
+static uint8_t guards[SLOTS][128], successor[SLOTS][136];
+#endif
+static unsigned pending;
+static unsigned prediction;
+uint8_t jit_join[SLOTS],jit_more[SLOTS];
+#endif
+uint8_t jit_pool[SLOTS][BYTES];
+static uint8_t *prior[SLOTS];
+static uint8_t first[SLOTS];
+static unsigned recent[SLOTS];
+/* The directory is indexed by the guest instruction address. Each bucket
+ * owns at most one slot. A collision only evicts after successful decode.
+ * Emit the occupied PCs for each opcode as a list of native compares so
+ * ordinary opcodes never have to pay for a directory lookup. */
+enum { BUCKETS=128 };
+static const uint8_t *seen[BUCKETS];
+static uint8_t score[BUCKETS],owner[BUCKETS],key[SLOTS];
+static uint8_t dirty,last_key[128];
+static unsigned bucket(uint16_t pc){
+    return (pc^(pc>>8))&(BUCKETS-1);
+}
+uint8_t jit_count, jit_index;
+uint8_t jit_length[SLOTS];
+uint32_t jit_builds;
+/* One target cache for short address-adjustment subroutines in the
+ * fixed low page. Any caller may share a published translation. */
+extern uint8_t jit_stride[],jit_drop[];
+extern uint8_t jit_target[],jit_bit_tag[],jit_bit_hi[],jit_bit_offset[],jit_bit_mask[],jit_bit_index[];
+static uint16_t last_bit;
+/* A CALL target belongs to all callers of this leaf. The low page is
+ * immutable until reset. Its compiled address is always a guest PC. */
+static void learn_bit(const uint8_t *page,uint16_t pc){
+    if(pc>=0x3ffc || !page)return;
+    const uint8_t *s=page+pc;
+    if((s[0]&0xdf)!=0xdd || s[1]!=0xcb || (s[3]&0xc7)!=0x46 || s[4]!=0xc9)return;
+    if(last_bit!=pc){last_bit=pc;return;}
+    jit_bit_index[2]=s[0]==0xdd?20:22;
+    jit_bit_offset[1]=s[2];
+    jit_bit_mask[1]=1<<((s[3]>>3)&7);
+    jit_bit_hi[1]=pc>>8;
+    jit_bit_tag[1]=pc;
+}
+uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
+unsigned jit_leaf_cost;
+int jit_leaf_delta;
+static uint16_t last_leaf;
+static void scan_leaf(const uint8_t *page,uint16_t pc){
+    const uint8_t op=page[pc];
+    unsigned start=pc,end=pc;
+    while(pc-start<16 && page[start-1]==op)start--;
+    while(end-start<16 && page[end]==op)end++;
+    if(end-start<3 || page[end]!=0xc9)return;
+    if(last_leaf!=start){last_leaf=start;return;}
+    const int count=end-start;
+    jit_leaf_hi=start>>8;
+    jit_leaf_kind=(op>>4)+1;
+    jit_leaf_r=count+2;
+    jit_leaf_delta=op&8?-count:count;
+    jit_leaf_cost=count*6+27;
+    jit_target[1]=start;
+}
+
+static __attribute__((noinline)) uint8_t *emit24(uint8_t *p,uint8_t op,uintptr_t x){
+    *p++=op;
+    memcpy(p,&x,3);
+    return p+3;
+}
+static __attribute__((noinline)) uint8_t *jp(uint8_t *p,const void *t){return emit24(p,0xc3,(uintptr_t)t);}
+static __attribute__((noinline)) uint8_t *ecall(uint8_t *p,const void *t){return emit24(p,0xcd,(uintptr_t)t);}
+static __attribute__((noinline)) uint8_t *ld_de(uint8_t *p,uintptr_t x){return emit24(p,0x11,x);}
+static __attribute__((noinline)) uint8_t *ld_bc(uint8_t *p,uintptr_t x){return emit24(p,0x01,x);}
+static inline uint8_t *put24(uint8_t *p,uintptr_t x){
+    memcpy(p,&x,3);
+    return p+3;
+}
+static __attribute__((noinline)) uint8_t *copy(uint8_t *p,const void *s,unsigned n){
+    memcpy(p,s,n);return p+n;
+}
+static inline uint8_t *branch(uint8_t *p,uint8_t op,const void *target){
+    return emit24(p,op,(uintptr_t)target);
+}
+static __attribute__((noinline)) uint8_t *emit_bit(uint8_t *p,int ctl){
+    static const uint8_t bits[]={6,0,2,7};
+    *p++=0xdd;*p++=0xcb;*p++=5;
+    *p++=0x46+8*bits[((ctl<4?ctl:ctl-4)>>1)&3];
+    return p;
+}
+static __attribute__((noinline)) uint8_t *emit_cost(uint8_t *p,unsigned ticks){
+    *p++=0xdd;*p++=0x34;*p++=27;
+    p=ld_de(p,ticks);
+    *p++=0xfd;*p++=0x19;
+    return branch(p,0xda,jit_done);
+}
+static __attribute__((noinline)) uint8_t *emit_refund(uint8_t *p,int delta,uint16_t pc){
+    p=ld_bc(p,(uintptr_t)delta);
+    *p++=0xfd;*p++=0x09;
+    p=ld_bc(p,0);
+    return emit24(p,0x21,pc);
+}
+void jit_reset(void){
+    while(jit_count){
+        unsigned i=--jit_count;
+        if(jit_ops[first[i]]==jit_pool[i])jit_ops[first[i]]=prior[i];
+    }
+    memset(owner,0,sizeof owner);
+    memset(last_key,255,sizeof last_key);
+    dirty=0;
+#if CHAIN
+    pending=prediction=0;
+#endif
+    jit_target[1]=0;
+    last_bit=0xffff;jit_bit_tag[1]=0;jit_bit_hi[1]=0xff;
+    jit_leaf_kind=0;last_leaf=0;jit_index=0;
+    memset(score,0,sizeof score);
+    memset(seen,0,sizeof seen);
+}
+/* The two PC tests in every slot have identical miss successors.
+ * A hop enters the next compare AFTER its EXX. The real mapped
+ * pointer and consumed PC are still live in HL and BC. */
+static void redirect(uint8_t *base,uint8_t *dest){
+    put24(base+5,(uintptr_t)dest);
+    put24(base+12,(uintptr_t)dest);
+}
+static void detach(unsigned slot){
+    if(key[slot]==255)return;
+    uint8_t op=first[slot],*base=jit_pool[slot],*dest;
+    memcpy(&dest,base+5,3);
+    if(jit_ops[op]==base)jit_ops[op]=dest-1;
+    else{
+        for(unsigned i=0;i<jit_count;i++){
+            if(key[i]==255 || first[i]!=op)continue;
+            uint8_t *target;
+            memcpy(&target,jit_pool[i]+5,3);
+            if(target==base+1){redirect(jit_pool[i],dest);break;}
+        }
+    }
+    owner[key[slot]]=score[key[slot]]=0;
+    key[slot]=255;
+    jit_length[slot]=0;
+    recent[slot]=0;
+}
+#if CHAIN && RAMJIT
+/* The RAM guard is checked on every execution. Mismatches take the
+ * permanent handler immediately. Retire dirty slots together at the next
+ * sampling boundary where no translated code can be in flight. */
+static void ram_check(unsigned slot,const uint8_t *src,unsigned size,
+                      uint8_t *next,uint8_t *old){
+    uint8_t *p=guards[slot];
+    *p++=0xe5;
+    uint8_t *miss=p+(size-1)*6+5;
+    for(unsigned j=1;j<size;j++){
+        *p++=0x23;*p++=0x7e;*p++=0xfe;*p++=src[j];
+        *p++=0x20;*p=(uint8_t)(miss-p-1);p++;
+    }
+    *p++=0xe1;p=jp(p,next);
+    *p++=0xaf;p=branch(p,0x32,&jit_length[slot]);
+    *p++=0x3c;p=branch(p,0x32,&dirty);
+    p=branch(p,0x21,&jit_ops[*src]);
+    p=ld_de(p,(uintptr_t)jit_pool[slot]);
+    p=ecall(p,jit_drop);
+    *p++=0xe1;jp(p,old+1);
+}
+/* No later instruction may run after a write without revalidating.
+ * Include stack stores and read-modify-write operations on (HL). */
+static bool writes(uint8_t v){
+    return v==2 || v==0x12 || v==0x22 || v==0x32 ||
+           v==0x34 || v==0x35 || v==0x36 ||
+           (v&0xf8)==0x70 || (v&0xcf)==0xc5;
+}
+#endif
+static const Part *part(const uint8_t *s){
+    if(*s==0xed && (s[1]==0x42 || s[1]==0x52))
+        return &jit_parts[256+(s[1]>>4)-4];
+    if(*s==0xed){
+        if(s[1]==0x4b)return &jit_parts[258];
+        if(s[1]==0x5b)return &jit_parts[259];
+        if(s[1]==0x7b)return &jit_parts[260];
+    }
+    return &jit_parts[*s];
+}
+/* Resident expressions. Only approved ALU / register operations and typed
+ * constants execute. The four Z80 self-loads 40/49/52/5B are prefixes
+ * on an eZ80, so translate them to NOP. Do not pass SP or memory
+ * references through to the CE. A final ALU operation defines X/Y
+ * from A. Without one, require the entire span to preserve flags. */
+extern uint8_t jit_short_de[],jit_sbc_bc[],jit_sbc_de[],jit_enter[],jit_leave[],jit_mapped[],jit_put[],jit_spcheck[],jit_pushpc[];
+extern uint8_t g_flash_unlocked,jit_charge[],jit_rejoin[];
+#include "resident.h"
+/* Flag liveness is local to one expression. A test or register shift
+ * may execute when its flags are overwritten by a later ALU operation.
+ * Never accept a carry input before an instruction that defines it. */
+static unsigned resident(const uint8_t *s,unsigned limit,unsigned *span,
+                         unsigned *ticks,bool *flags,unsigned *refresh,bool ram,bool *stored){
+    unsigned n=0,len=0,t=0,m1=0,extra=0;
+    bool modified=false,carry=false;
+    *flags=false;
+    while(len<limit){
+        uint8_t v=s[len],kind=resident_kind[v];
+        unsigned bytes=1,cost=4;
+        bool result=false;
+        /* Keep the existing whole-loop accelerator for LD A,(HL) /
+         * LD (HL),A. Splitting it here costs most of the boot time. */
+        if(v==0x7e && s[len+1]==0x77)break;
+        if(kind==RJ_PREFIX){
+            if(len+1>=limit || (s[len+1]&7)==6)break;
+            kind=resident_kind[256+(s[len+1]>>3)];
+            bytes=2;cost=8;m1++;
+        }
+        /* A mapped load is CALL plus indexed operation, seven bytes.
+         * Limit expansion even in the longest loop (49+8+21+18+61).
+         * A plain register-only expression can still use all 20 bytes. */
+        bool store=kind==RJ_STORE;
+        if(store){
+            /* An inlined callee must never overwrite its return word,
+             * even through a second mapping of the stack page. */
+            if(!stored)break;
+            extra+=6;cost=7;kind=RJ_KEEP;
+            if(v==0x36){bytes=2;cost=10;}
+        }else if(kind>=RJ_READ){
+            if(len+extra+7>18)break;
+            extra+=6;cost=7;
+            kind=kind==RJ_READ?RJ_KEEP:kind==RJ_MEMALU?RJ_ALU:RJ_CARRY;
+        }
+        if(kind==RJ_STOP || (!carry && (kind==RJ_THROUGH || kind==RJ_CARRY || kind==RJ_ADC)))break;
+        if(kind==RJ_INC || kind==RJ_TEST)modified=true;
+        if(kind==RJ_ROT || kind==RJ_THROUGH)modified=carry=true;
+        if(kind==RJ_IMM || kind==RJ_CONST || kind==RJ_ADC){bytes=2;cost=7;}
+        if(kind==RJ_WORD){bytes=3;cost=10;extra++;}
+        if(kind==RJ_PAIR)cost=6;
+        if(kind>=RJ_ALU && kind<=RJ_ADC)result=modified=carry=true;
+        if(len+bytes>limit || (extra>=6 && len+bytes+extra>18))break;
+        len+=bytes;t+=cost;n++;m1++;
+        /* Stores preserve AF. A RAM write is always the last instruction,
+         * including when HL aliases the code through another bank. */
+        if((store || kind==RJ_PAIR || kind==RJ_WORD ||
+           (v!=0xcb && (kind==RJ_KEEP || kind==RJ_IMM) &&
+            (v==0xeb || (v&0x38)!=0x38))) && *span+bytes==len)result=*flags;
+        if(result || !modified){
+            *span=len;*ticks=t;*flags=result;*refresh=m1;
+        }
+        if(store && ram){*stored=true;break;}
+    }
+    return len==*span?n:0;
+}
+static uint8_t *emit_expr(uint8_t *p,const uint8_t *src,unsigned width){
+    /* ADL pair immediates take a third zero byte. Pair increments
+     * operate on the low 16 bits modulo 65536, and never escape
+     * as addresses. The next PC is always reloaded by the tail. */
+    for(unsigned i=0;i<width;){
+        uint8_t v=src[i++];
+        if(resident_kind[v]==RJ_STORE){
+            *p++=0xdd;*p++=v;*p++=4;
+            if(v==0x36)*p++=src[i++];
+            p=ecall(p,jit_put);
+            continue;
+        }
+        if(resident_kind[v]>=RJ_READ){
+            p=ecall(p,jit_mapped);
+            *p++=0xdd;*p++=v;*p++=4;
+            continue;
+        }
+        if(v==0xcb){*p++=v;*p++=src[i++];continue;}
+        if(v>=0x40 && v<0x60 && (v&7)==((v>>3)&7))v=0;
+        *p++=v;
+        if(v<0x30 && (v&15)==1){
+            *p++=src[i++];*p++=src[i++];*p++=0;
+        }else if((v&0xc7)==6 || (v&0xc7)==0xc6)*p++=src[i++];
+    }
+    return p;
+}
+extern uint8_t *jit_ctl[25],*jit_loads[4],*jit_stores[4],*jit_words[8];
+/* None of the resolved addresses is a host jump destination. */
+static int control_index(uint8_t op){
+    if((op&0xe7)==0x20)return (op>>3)&3;
+    if((op&0xc7)==0xc2)return 4+((op>>3)&7);
+    if((op&0xc7)==0xc4)return 12+((op>>3)&7);
+    if(op==0xc3)return 21;
+    if(op==0xcd)return 22;
+    if(op==0x10)return 23;
+    return -1;
+}
+/* Only reserve an opcode for the longer handler when its lookahead
+ * actually matches. Other occurrences remain safe block boundaries. */
+static bool fused(const uint8_t *s){
+    uint8_t v=*s,x=s[1];
+    return (v==0x47 && x==0x7b && model==MCSE) ||
+           (v==0x7e && x==0x77) || (v==0x11 && s[3]==0x2a) ||
+           (v==0x1a && (x==0x8e || x==0x86 || x==0xae)) ||
+           ((v==0x23 || v==0x2b) && x==v) ||
+           (v==0xf1 && x==0xc9) || v==0xe3 ||
+           (v==0x29 && (x==0x87 || x==0x17)) ||
+           (v==0xf5 && x==0xdb) || (v==0xc5 && x==0x41);
+}
+static void link_block(uint16_t start,const uint8_t *src){
+    unsigned op=*src;
+#if CHAIN && RAMJIT
+    const bool ram=g_wrbase[start>>14]!=NULL;
+#else
+    const bool ram=false;
+#endif
+    bool stored=false;
+    /* ED fragments can be interior only. Direct tail pointers must
+     * always refer to permanent handlers, even after eviction. */
+    if(!jit_parts[op].width)return;
+    unsigned hash=bucket(start),slot=jit_index;
+    uint8_t *base,*p=NULL;
+    bool child=false;
+#if CHAIN
+    uint8_t *repeat=NULL;
+decode:;
+#endif
+    /* Decode before eviction. Hard limit on bytes and slice length. */
+    const uint8_t *s=src;
+    /* Attempt register allocation first, then the general linker. */
+    unsigned width=0,cost=0,refresh=0;
+    bool flags=false;
+    unsigned expr=resident(src,ram?13:(child?16:20),&width,&cost,&flags,&refresh,ram,&stored);
+    uint8_t br=src[width];
+    bool loop=!child && expr && !stored && width<=11 && flags &&
+              (br==0x10 || br==0x18 || (br&0xe7)==0x20) &&
+              (int8_t)src[width+1]==-2-(int)width;
+    /* An accumulator operation supplies carry directly to the next
+     * 16-bit block. Stop at its exit to derive X/Y from the new H. */
+    bool wide=!child && expr && flags && (!ram || (!stored && width<=11)) && br==0xed &&
+              (src[width+1]==0x42 || src[width+1]==0x52) && cost<=228;
+    if(child){
+        if(!flags || expr<3)expr=0;
+    }else if(!loop && !wide && expr<4 && !(expr>=2 && flags &&
+       (control_index(br)>=0 || (!ram && br==0x18))))expr=0;
+    if(!expr)stored=false;
+    int span=0;
+    unsigned n=0,t=0,bytes=0;
+    if(expr){
+        /* A CB instruction costs two M1 fetches. The resident emitter
+           walks bytes separately, so n now tracks R, including in loops. */
+        s+=width;span=width;n=refresh;t=cost;
+        if(wide){
+            s+=2;span+=2;t+=15;n+=2;
+            /* Resolve the following local jump without dispatching.
+             * Keep the usual same-page bound for the four-byte tail. */
+            if(!ram && *s==0x18){
+                int offset=span+2+(int8_t)s[1];
+                if(offset>=-32 && offset<=44){
+                    s=src+offset;span=offset;t+=12;n++;
+                }
+            }
+        }
+        if(loop){t+=br==0x10?13:12;n++;}
+    }
+    while(!expr && n<12){
+        uint8_t v=*s;
+        /* A compiled prefix must never split a hand-fused chain. */
+        if(fused(s))break;
+        if(v==0x18){
+            if(ram || t>243)break;
+            int off=(int)span+2+(int8_t)s[1];
+            if(off< -32 || off>44)break;
+            s=src+off;
+            span=off;
+            n++;
+            t+=12;
+            break;
+        }
+        const Part *q=part(s);
+        if(!q->width || t+q->cycles>255)break;
+        unsigned k=q->bytes+(q->width==3 || q->width==5?4:q->width==2?2:0);
+        /* At most 27 bytes of edge code, 12 for the budget guard,
+         * 4 for a RAM validation jump, 26 for the tail. The parent has a larger dispatch guard. */
+        if(k+bytes>(child?CHILD-69:ram?BYTES-77:BYTES-73))break;
+        bytes+=k;
+        unsigned size=q->width==4?2:q->width==5?4:q->width;
+        if(ram && span+(int)size>13)break;
+        span+=size;
+        s+=size;
+        t+=q->cycles;
+        n++;
+#if CHAIN && RAMJIT
+        if(ram && writes(v)){stored=true;break;}
+#endif
+    }
+    /* Jump straight to the next fixed handler with a predecoded fetch.
+     * These control opcodes can never be cache owners. */
+    unsigned exit_op=*s;
+    uint8_t *tail=NULL;
+
+    if(exit_op==0xc9 || exit_op==0xcd || exit_op==0xc3 ||
+       (exit_op&0xe7)==0x20 || (exit_op&0xc7)==0xc0 ||
+       (exit_op&0xc7)==0xc2 || exit_op==0xcb || exit_op==0xed ||
+       exit_op==0xdd || exit_op==0xfd || exit_op==0xdb || exit_op==0xd3)
+        tail=jit_ops[exit_op]+1;
+    int ctl=control_index(exit_op);
+    /* A translated DEC BC / LD A,B / OR C tail would bypass the
+     * dispatcher on the fill loop's taken JR. Keep the ordinary JR
+     * handler for these displacements. It checks the full loop again. */
+    if(exit_op==0x20 && model==MCSE && (s[1]==0xf1 || s[1]==0xef))ctl=-1;
+    if(ram){tail=NULL;if(stored)ctl=-1;}
+    if(ctl>=0)tail=jit_ctl[ctl];
+#if CHAIN
+    /* A block that ends at a fixed opcode can also feed that opcode
+     * directly. Never capture a recyclable entry from the dispatch
+     * table. Preserve ordinary fallthrough for a possible child. */
+    if(!ram && !tail && (child || !jit_parts[exit_op].width || fused(s))){
+        uint8_t *fixed=jit_ops[exit_op];
+        if((uintptr_t)fixed<(uintptr_t)jit_pool ||
+           (uintptr_t)fixed>=(uintptr_t)jit_pool+sizeof jit_pool)
+            tail=fixed+1;
+    }
+    if(child){
+        if(!n){
+            /* A trace may end at an indexed operation, CALL, I/O
+             * or other fixed handler. Supply its real fetch pointer.
+             * BC is still the unconsumed PC at the event boundary. */
+            if(!ram && !jit_parts[exit_op].width){
+                *p++=3;
+                p=branch(p,0x21,src);
+                jp(p,jit_ops[exit_op]+1);
+            }else jp(p,jit_next);
+            return;
+        }
+        p=copy(p,jit_lea,3);
+        p=ld_de(p,tail?t:t-1);
+        *p++=0x19;
+        p=branch(p,0xda,jit_next);
+        jit_join[slot]=p-jit_chain[slot];
+        jit_more[slot]=n;
+#if RAMJIT
+        if(ram){
+            unsigned count=span+(ctl<0?0:ctl<4 || ctl==23?2:3);
+            uint8_t *q=successor[slot];
+            p=jp(p,q);
+            q=branch(q,0x21,src);
+            for(unsigned j=0;j<count;j++){
+                *q++=0x7e;*q++=0xfe;*q++=src[j];
+                q=branch(q,0xc2,jit_next);
+                *q++=0x23;
+            }
+            jp(q,p);
+        }
+#endif
+        goto body;
+    }
+#endif
+    /* An ALU immediate feeding an ED arithmetic operation and a
+     * conditional return is useful even without a direct target. */
+    if(!loop && n<3 && !(n==2 && (ctl>=0 || (expr && !ram && br==0x18) ||
+       (!ram && (op&0xc7)==0xc6 && src[2]==0xed && (exit_op&0xc7)==0xc0))))return;
+    if(ram && !expr && !loop && ctl<0 && n<6 && op!=0x79)return;
+    /* Select by address first. CLOCK resolves pool pressure only.
+     * If the directory collided, recycle exactly the displaced slot. */
+    if(owner[hash]){
+        slot=owner[hash]-1;
+        /* Do not immediately evict a fresh directory replacement
+         * when it occupied the current CLOCK hand. */
+        if(jit_count==SLOTS && jit_index==slot)
+            jit_index=(slot+1==SLOTS)?0:slot+1;
+    }
+    else{
+        if(jit_count==SLOTS){
+            while(recent[slot]){
+                recent[slot]=0;
+                slot=(slot+1==SLOTS)?0:slot+1;
+            }
+        }
+        jit_index=(slot+1==SLOTS)?0:slot+1;
+    }
+    if(slot<jit_count)detach(slot);
+    else jit_count++;
+    uint8_t *miss=jit_ops[op],*old=miss;
+    if((uintptr_t)miss>=(uintptr_t)jit_pool &&
+       (uintptr_t)miss<(uintptr_t)jit_pool+sizeof jit_pool){
+        for(unsigned j=0;j<jit_count;j++)
+            if(jit_pool[j]==miss){old=prior[j];break;}
+    }
+    recent[slot]=0;
+    p=base=jit_pool[slot];
+#if CHAIN
+    jit_join[slot]=255;
+    jit_more[slot]=0;
+#endif
+    prior[slot]=old;
+    first[slot]=op;
+    jit_length[slot]=n;
+    key[slot]=hash;
+    owner[hash]=slot+1;
+    seen[hash]=src;
+    score[hash]=255;
+    jit_builds++;
+    /* EXX returns from the dispatch table. Compare the consumed PC
+     * and the actual code pointer. Only a PC miss may try a sibling.
+     * Every guard failure preserves the mapped fetch pointer. */
+    *p++=0xd9;
+    *p++=0x79; *p++=0xfe; *p++=(uint8_t)(start+1);
+    p=branch(p,0xc2,miss+1);
+    *p++=0x78; *p++=0xfe; *p++=(uint8_t)((start+1)>>8);
+    p=branch(p,0xc2,miss+1);
+    if(start>=0x4000){
+        *p++=0xeb;
+        p=branch(p,0x21,src);
+        static const uint8_t sbc_de[]={0xb7,0xed,0x52,0xeb};
+        p=copy(p,sbc_de,4);
+        p=branch(p,0xc2,old+1);
+    }
+#if CHAIN && RAMJIT
+    if(ram){
+        if(op==0x79 && start>=0xc000 && (src[1]==0xae || src[1]==0xb6) &&
+           src[2]==0x77 && src[3]==0x19 && src[4]==0x10 && src[5]==0xfa){
+            p=jp(p,guards[slot]);
+            ram_check(slot,src,6,p,old);
+            *p++=0x3e;*p++=src[1];
+            jp(p,jit_stride);
+            jit_ops[op]=base;
+            return;
+        }
+        unsigned len=span+(ctl<0?0:ctl<4 || ctl==23?2:3);
+        p=jp(p,guards[slot]);
+        ram_check(slot,src,loop?width+2:len,p,old);
+    }
+#endif
+    /* All fragments cost at most 20 T, with at most 12 per prefix.
+     * Shadow BC is zero extended. Preserve HL even on budget misses. */
+    unsigned reserve=tail||loop?t:t-1;
+#if CHAIN
+    /* A short forward conditional can skip an expression. A local leaf
+     * with no stack operations can also return to this very next PC.
+     * Use the private chain slot for the optional arm. Its RET cc is a
+     * host return to the emitter, never a jump to an untrusted address.
+     * Both paths end with AF defined by an ALU result, so X/Y are valid.
+     * Reserve the longer time up front, then charge the actual path. */
+    uint8_t *arm=NULL;
+    bool repeat_arm=false;
+    unsigned return_word=0;
+    if(!ram && expr && !loop && !wide && (ctl==21 || br==0x18)){
+        /* Both ends are guarded by the same immutable mapping. Use
+         * the private continuation for an independently decoded body,
+         * leaving BC, DE, HL and AF live. Never capture an evictable PC. */
+        uint16_t to=ctl==21?s[1]|((uint16_t)s[2]<<8):start+width+2+(int8_t)s[1];
+        if(!((to^start)&0xc000) && (to&16383)<=16384-24){
+            const uint8_t *in=src+((int)to-start);
+            unsigned len=0,cycles=0,r=0;
+            bool af=false;
+            /* A hot sample can be inside a loop. Stop the other
+             * block at this entry rather than translating its suffix
+             * twice. Writes cannot change the immutable source page. */
+            unsigned limit=to<start && start-to<18?start-to:18;
+            if(resident(in,limit,&len,&cycles,&af,&r,false,&stored) &&
+               (af || !flags) && t+cycles+12<255){
+                arm=jit_chain[slot];
+                *emit_expr(arm,in,len)=0xc9;
+                t+=cycles+(ctl==21?10:12);n+=r+1;
+                flags=af;span=(int)to-start+len;
+                reserve=t-1;ctl=-1;tail=NULL;
+                if(!span && af && t<=128)repeat_arm=true;
+            }
+        }
+    }
+    if(!ram && expr && !wide && !loop && flags && ((unsigned)ctl<20 || ctl==22)){
+        bool call=ctl>=12,jr=ctl<4;
+        uint16_t fall=start+width+(jr?2:3);
+        uint16_t target=jr?fall+(int8_t)s[1]:s[1]|((uint16_t)s[2]<<8);
+        unsigned extent=call?10:target-fall;
+        if(extent && extent<=10 && !((target^start)&0xc000) &&
+           (target&16383)<=16384-12){
+            unsigned len=0,cycles=0,r=0;
+            bool af=false;
+            const uint8_t *in=call?src+((int)target-start):s+(jr?2:3);
+            if(resident(in,extent,&len,&cycles,&af,&r,false,NULL) && af &&
+               (call?in[len]==0xc9:len==extent) && (!jr || cycles>=5) &&
+               t+cycles+27<255){
+                uint8_t *q=arm=jit_chain[slot];
+                if(ctl!=22)*q++=0xc0+8*(jr?ctl:call?(ctl-12)^1:ctl-4);
+                if(call){
+                    p=ecall(p,jit_spcheck);
+                    p=branch(p,0xda,old+1);
+                    if(ctl==22){
+                        return_word=fall;
+                        for(unsigned j=0;j<width;j++)
+                            if(resident_kind[src[j]]>=RJ_READ)return_word=0;
+                    }
+                    if(!return_word){
+                        *q++=0xd5;q=ld_de(q,fall);
+                        q=ecall(q,jit_pushpc);*q++=0xd1;
+                    }
+                    cycles+=17;r++;
+                }else if(jr)cycles-=5;
+                q=emit_expr(q,in,len);
+                if(ctl==22){
+                    *q=0xc9;n+=r;t+=cycles;cycles=0;
+                }else{
+                    copy(q,jit_charge,13);q[4]=r;q[7]=cycles;
+                }
+                span=(call?fall:target)-start;
+                n++;t+=jr?12:10;reserve=t+cycles-1;
+                ctl=-1;tail=NULL;
+                if(src[span]==0x18 && (int8_t)src[span+1]==-2-span &&
+                   t+reserve+24<=255){
+                    repeat_arm=true;span=0;n++;t+=12;reserve+=12;
+                }
+            }
+        }
+    }
+#endif
+    *p++=0xd9;
+    p=copy(p,jit_lea,3);
+    *p++=0x0e; *p++=reserve;
+    *p++=0x09; *p++=0xd9;
+    p=branch(p,0xda,old+1);
+    *p++=0xed; p=branch(p,0x43,recent+slot);
+#if CHAIN
+    if(return_word){
+        p=ld_de(p,return_word);
+        p=ecall(p,jit_pushpc);
+    }
+    repeat=p;
+body:
+#endif
+    s=src;
+    if(expr){
+        unsigned prefix=(uintptr_t)jit_leave-(uintptr_t)jit_enter;
+
+        if(loop){
+            static const uint8_t lp[]={0xd9,0x0e,0,0xfd,0x09,0x7a,0xd9,8};
+            p=copy(p,lp,8);p[-6]=t;
+        }
+        bool narrow=wide && width==2 && (op&0xc7)==0xc6 && src[3]==0x52;
+        unsigned skip=narrow?6:0;
+        p=copy(p,jit_enter+skip,prefix-skip);
+        uint8_t *head=p;
+        p=emit_expr(p,src,width);
+#if CHAIN
+        if(arm)p=ecall(p,arm);
+        if(repeat_arm){
+            copy(p,jit_rejoin,24);
+            p[6]=t+reserve;p[11]=t;p[16]=n;p[21]=(uint8_t)(head-p-22);
+            p+=24;
+        }
+#endif
+        if(loop){
+            uint8_t *skip=NULL;
+            if(br!=0x18){
+                *p++=br; *p++=20;
+                *p++=8; *p++=0xd9; *p++=0xc6; *p++=n;
+                p=emit_refund(p,-5,start+width+2);
+                *p++=0x18; skip=p++;
+            }
+            static const uint8_t l2[]={8,0xd9,0xc6,0,0xfd,0x09,0x38,4,0xd9,8,0x18};
+            p=copy(p,l2,11);p[-8]=n;
+            *p=(uint8_t)(head-p-1);p++;
+            p=emit_refund(p,-(int)t,start);
+            if(skip)*skip=(uint8_t)(p-skip-1);
+            static const uint8_t l3[]={0x57,0xe5,0xd9,8};
+            p=copy(p,l3,4);
+            p=ecall(p,jit_leave);
+            *p++=0xc1;
+            jp(p,jit_next);
+            jit_ops[op]=base;
+            return;
+        }
+        if(wide)p=ecall(p,narrow?jit_short_de:
+                          src[width+1]==0x42?jit_sbc_bc:jit_sbc_de);
+        else if(flags)p=ecall(p,jit_leave);
+        else p=copy(p,jit_leave,21);
+    }
+    for(unsigned i=0;!expr && i<n;i++){
+        if(*s==0x18)break;
+        const Part *q=part(s);
+        const uint8_t *body=fast_dispatch+q->offset;
+        if(q->width==2){*p++=0x3e; *p++=s[1];}
+        if(q->width==5){
+            *p++=0x11;*p++=s[2];*p++=s[3];*p++=0;
+            if(s[2]!=255 || (s[3]&63)!=63){
+                p=ecall(p,jit_words[s[3]>>6]);
+                p=copy(p,body+4,q->bytes-4);
+            }else p=copy(p,body,q->bytes);
+            s+=4;continue;
+        }
+        if(q->width==3){*p++=0x11; *p++=s[1]; *p++=s[2]; *p++=0;}
+        if(*s==0x3a){
+            p=ecall(p,jit_loads[s[2]>>6]);
+            p=copy(p,body+4,q->bytes-4);
+        }else if(*s==0x32){
+            p=copy(p,body,3);
+            p=ecall(p,jit_stores[s[2]>>6]);
+        }else if((*s==0x22 || *s==0x2a) &&
+                 (s[1]!=255 || (s[2]&63)!=63)){
+            unsigned index=(s[2]>>6)+(*s==0x22?4:0);
+            p=ecall(p,jit_words[index]);
+            p=copy(p,body+4,q->bytes-4);
+        }else p=copy(p,body,q->bytes);
+        s+=q->width==4?2:q->width;
+    }
+    uint16_t next=start+span+(tail!=NULL);
+    uint16_t dest=0;
+    if(ctl>=0){
+        const uint8_t *addr=src+span;
+        if(ctl<4 || ctl==23){
+            next++;
+            dest=next+(int8_t)addr[1];
+        }else{
+            next+=2;
+            dest=addr[1]|((uint16_t)addr[2]<<8);
+        }
+    }
+    p=ld_bc(p,next);
+    static const uint8_t ep[]={0xd9,0x7a,0xc6,0,0x57,0x0e,0,0xfd,0x09,0xd9};
+    p=copy(p,ep,10);p[-7]=n;p[-4]=t;
+#if CHAIN
+    if(!stored && !child && dest==start && ((ctl>=0 && ctl<12) || ctl==23)){
+        uint8_t *edge=jit_chain[slot];
+        jp(p,edge);
+        p=edge;
+        if(ctl==23){
+            *p++=0xdd;*p++=0x35;*p++=6;
+            p=branch(p,0xca,jit_ctl[24]);
+        }else{
+            p=emit_bit(p,ctl);
+            p=branch(p,ctl&1?0xca:0xc2,tail);
+        }
+        p=ld_bc(p,start);
+        p=emit_cost(p,ctl==23?13:ctl<4?12:10);
+        p=copy(p,jit_lea,3);
+        p=ld_de(p,t);*p++=0x19;
+        p=branch(p,0xda,jit_next);
+        jit_join[slot]=p-edge;jit_more[slot]=n;
+        *p++=0x03;
+        jp(p,repeat);
+        jit_ops[op]=base;
+        return;
+    }
+    if(!child && !arm && (ram?(unsigned)ctl<12:(!tail || (ctl>=0 && (ctl<20 || ctl==21))))){
+        bool conditional=(unsigned)ctl<12;
+        bool taken=conditional && (prediction&0x10000);
+        if(conditional && !prediction){
+            uint8_t *edge=jit_chain[slot];
+            jp(p,edge);
+            p=edge;
+            p=emit24(p,0x21,start);
+            p=emit_bit(p,ctl);
+            *p++=ctl&1?0x28:0x20;*p++=4;
+            p=emit24(p,0x21,0x10000u+start);
+            p=branch(p,0x22,&pending);
+            p=ld_de(p,dest);
+            jp(p,tail);
+            jit_ops[op]=base;
+            return;
+        }
+        uint16_t at=ctl==21 || taken?dest:next;
+        unsigned off=at&16383;
+        if(!((at^start)&0xc000) && off>=32 && off<=16384-48){
+            const uint8_t *entry=g_rdbase[start>>14]+off;
+            if((conditional && !ram) || (jit_parts[*entry].width && !fused(entry))){
+                uint8_t *edge=jit_chain[slot];
+                if(!tail){
+                    p=branch(p,0xd2,edge);
+                    jp(p,jit_done);
+                }else{
+                    jp(p,edge);
+                }
+                jit_ops[op]=base;
+                p=edge;
+                if(ctl>=0){
+                    if(ctl==21){
+                        p=ld_bc(p,dest);
+                    }else{
+                        p=emit_bit(p,ctl);
+                        if(taken){
+                            p=branch(p,ctl&1?0xca:0xc2,tail);
+                            p=ld_bc(p,dest);
+                        }else{
+                            *p++=ctl&1?0x28:0x20;*p++=8;
+                            p=ld_de(p,dest);
+                            p=jp(p,tail);
+                        }
+                    }
+                    p=emit_cost(p,ctl<4?(taken?12:7):10);
+                }
+                start=at;src=entry;child=true;
+                goto decode;
+            }
+        }
+    }
+#endif
+    if(tail){
+        if(ctl>=0)p=ld_de(p,dest);
+        else p=branch(p,0x21,src+span);
+        p=jp(p,tail);
+    }else{
+        p=branch(p,0xd2,jit_next);
+        p=jp(p,jit_done);
+    }
+    jit_ops[op]=base;
+}
+void jit_sample(uint16_t pc){
+    if(dirty){
+        dirty=0;
+        for(unsigned j=0;j<jit_count;j++)if(!jit_length[j])detach(j);
+    }
+    if(model==MCSE && g_flash_unlocked)return;
+#if CHAIN
+    if(pending){
+        unsigned edge=pending;
+        pending=0;
+        uint16_t head=edge;
+        unsigned h=bucket(head);
+        const uint8_t *map=g_rdbase[head>>14];
+        if(map && (head<0x8000?!g_wrbase[head>>14]:map==g_wrbase[head>>14]) &&
+           owner[h] && score[h]==255 &&
+           seen[h]==map+(head&16383)){
+            prediction=edge;
+            link_block(head,seen[h]);
+            prediction=0;
+        }
+    }
+#endif
+    unsigned page=pc>>14,off=pc&16383;
+    if(off<32 || off>16384-48 || !g_rdbase[page])return;
+#if CHAIN && RAMJIT
+    if(g_wrbase[page]){
+        if(page<2 || g_rdbase[page]!=g_wrbase[page])return;
+    }else if(page>1)return;
+#else
+    if(page>1 || g_wrbase[page])return;
+#endif
+    const uint8_t *src=g_rdbase[page]+off;
+    unsigned i=*src;
+    /* A sampled back edge identifies its block head even if slice
+     * alignment always lands on the branch. Stay inside one mapping. */
+    if(i==0x10 || i==0x18 || (i&0xe7)==0x20){
+        int back=-2-(int8_t)src[1];
+        if(back<=0 || back>11 || off<32u+back)return;
+        src-=back;pc-=back;i=*src;
+    }
+    if(!page && (i&0xc7)==3 && i<0x30 && src[1]==i){
+        scan_leaf(g_rdbase[0],pc);return;
+    }
+    if(i==0xcd){learn_bit(g_rdbase[0],src[1]|((uint16_t)src[2]<<8));return;}
+    if(!page && (i&0xdf)==0xdd && src[1]==0xcb){learn_bit(g_rdbase[0],pc);return;}
+    if(!jit_parts[i].width)return;
+    /* Pair increments and indirect accumulator reads are common
+     * interior operations. Competing for their entry gates churns
+     * the cache while they still compile inside longer chains. */
+    if(page<2 && (i==0x23 || i==0x2b || i==0x1a))return;
+    if(page>=2 && (i==0x1a || i==0x19 || i==0xf1 || i==0x78 || i==0x13 ||
+                   i==0xe5 || i==0xc5 || i==0xf5 || i==0xd5))return;
+    unsigned hash=bucket(pc);
+    /* Banked ROM often enters through a short immediate ALU test.
+     * A recurring two-byte arithmetic successor helps distinguish
+     * it from the many single-instruction uses of the same opcode. */
+    if(page<2 && (i&0xc7)==0xc6 && src[2]==0xed &&
+       (src[3]==0x42 || src[3]==0x52) && (src[4]&0xc7)==0xc0){
+        if(score[hash]<5 || seen[hash]!=src){
+            seen[hash]=src;score[hash]=5;link_block(pc,src);
+        }
+        return;
+    }
+    /* Prefer interior translation of frequent short operations
+     * where dispatch guards otherwise dominate useful hits. */
+    if(i==0x2a || i==0x3a || i==0xb7 || i==0x1b || (i>=0xb8 && i<=0xbf))return;
+    if(seen[hash]==src && score[hash]>=5)return;
+    /* Only admission is filtered by opcode. Sustained samples of a
+     * new address never discard an already translated sibling. */
+    uint8_t *head=jit_ops[i];
+    bool busy=(uintptr_t)head>=(uintptr_t)jit_pool &&
+              (uintptr_t)head<(uintptr_t)jit_pool+sizeof jit_pool;
+    if(seen[hash]!=src || ((!busy || i==0xe6 || i==0x21 || i==0xfe) &&
+                           last_key[i&127]!=hash)){
+        last_key[i&127]=hash;
+        seen[hash]=src;score[hash]=1;return;
+    }
+    unsigned threshold=(i==0x3e || i==0x21 || i==0xe6 || i==0x11 || i==0x27 ||
+                        i==0x22 || i==0x32 || i==0x36 || i==0xfe)?4:
+                       busy && i!=0x79?5:2;
+    if(++score[hash]<threshold)return;
+    score[hash]=5;
+    link_block(pc,src);
+}
+#else
+uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
+unsigned jit_leaf_cost;
+int jit_leaf_delta;
+void jit_reset(void){}
+#endif

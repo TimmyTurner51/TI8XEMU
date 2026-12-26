@@ -1,0 +1,155 @@
+"""Native blocks for repeated Z80 arithmetic and copy setup sequences.
+The dispatcher enters with BC pointing just beyond the first opcode.
+Reject partial instructions, mappings and short time slices before committing.
+"""
+
+def emit_blocks(emit,load,save,flags):
+    divide(emit,load,save,flags)
+    # RRA / RR E / DJNZ. A shift through the carry bit. The final RR
+    # supplies all the flags, including the two undocumented result bits.
+    emit('rr_pair:', 'ld a,b','sub $C1','cp $3E','jp nc,rr_single',
+         'push hl','inc hl','inc hl','ld a,(hl)','cp $1B','jr nz,rr_miss',
+         'inc hl','ld a,(hl)','cp $10','jr nz,rr_miss',
+         'inc hl','ld a,(hl)','cp $FB','jr nz,rr_miss',
+         'ld a,(ix+6)','dec a','cp 8','jr nc,rr_miss',
+         'lea hl,iy','ld de,199','add hl,de','jr c,rr_miss','pop hl',
+         'push bc','ld b,(ix+6)','ld e,(ix+9)','ld a,(ix+5)','rrca',
+         'ld a,(ix+4)','rr_loop:', 'rra','rr e','djnz rr_loop',
+         'ld (ix+4),a','ld (ix+9),e')
+    flags('e')
+    emit('ld a,(ix+6)','ld (ix+6),b','ld hl,25','ld h,a','mlt hl',
+         'add a,a','add a,a','add a,(ix+27)','ld (ix+27),a',
+         'ld de,-5','add hl,de','ex de,hl','add iy,de','pop bc',
+         'ld hl,4','add hl,bc','ld c,l','ld b,h','jp next_op',
+         'rr_miss:','pop hl','jp rr_single')
+    # Multiply one byte by repeated shifts and conditional 16-bit adds.
+    # DJNZ preserves the flags of ADD A,A or the conditional ADD HL,DE.
+    emit('mul_try:', 'ld a,b','sub $C1','cp $3E','jp nc,mul_plain',
+         'push hl','inc hl','inc hl')
+    for v in (0x30,1,0x19,0x10,0xf9):
+        emit('ld a,(hl)',f'cp {v}','jr nz,mul_reject','inc hl')
+    emit('ld a,(ix+6)','dec a','cp 8','jr nc,mul_reject',
+         'lea hl,iy','ld de,367','add hl,de','jr c,mul_reject',
+         'pop hl','push bc','ld b,(ix+6)','ld c,(ix+27)')
+    load(2,'hl')
+    load(1)
+    emit('ld a,(ix+4)','mul_loop:', 'add.sis hl,hl','add a,a','jr c,mul_plus',
+         'djnz mul_even','jr mul_finish_even',
+         'mul_plus:', 'push af','add.sis hl,de','djnz mul_odd','jr mul_finish_odd',
+         'mul_odd:', 'pop af','push de','ld de,46','add iy,de','pop de',
+         'inc c','jr mul_r',
+         'mul_even:', 'push de','ld de,40','add iy,de','pop de',
+         'mul_r:', 'inc c','inc c','inc c','inc c','jr mul_loop',
+         'mul_reject:', 'pop hl','jp mul_plain',
+         'mul_finish_odd:', 'push af','pop de','ld a,e','and $11','ld e,a',
+         'ld a,h','and $28','or e','ld e,a','pop af','ld (ix+4),a')
+    # Preserve result HL before using it as a flag temporary.
+    save(2,'hl')
+    emit('push af','pop hl','ld a,l','and $C4','or e','ld (ix+5),a',
+         'inc c','ld de,41','jr mul_done',
+         'mul_finish_even:', 'ld (ix+4),a')
+    save(2,'hl')
+    flags()
+    emit('ld de,35','mul_done:', 'ld (ix+6),b','ld a,c','add a,4','ld (ix+27),a',
+         'add iy,de','pop bc','ld hl,6','add hl,bc','ld c,l','ld b,h','jp next_op')
+
+    # PUSH HL / LD HL,(base) / LD DE,(offset) / ADD HL,DE followed by
+    # one of three common ways to set up HL, DE and BC for a block copy.
+    # The immediate pointers are read only after all opcode guards pass.
+    # Code, input words and the pushed words occupy disjoint offsets even
+    # when two slots alias. No assumptions about the next instruction.
+    emit('copy_try:', 'ld a,b','sub $C1','cp $2E','jp nc,copy_plain',
+         'ld a,(ix+3)','cp $F1','jp c,copy_plain',
+         'push hl','lea hl,iy','ld de,193','add hl,de','jp c,copy_restore',
+         'ld hl,(_fast_read_bias+6)','ld a,h','or l','jp z,copy_restore',
+         'ld hl,(_fast_write_bias+9)','ld a,h','or l','jp z,copy_restore',
+         'pop hl','push iy','push hl','pop iy')
+    def verify(seq,off=0):
+        for i,t in enumerate(seq,off):
+            if t=='@':
+                # Word starts in 8000h..AEFFh, never touches the stack.
+                emit(f'ld a,(iy+{i+1})','sub $80','cp $2F','jp nc,copy_reject')
+            elif t is not None:
+                emit(f'ld a,(iy+{i})',f'cp {t}','jp nz,copy_reject')
+    verify([0xed,0x5b,'@',None,0x19],4)
+    verify(['@'],2)
+    emit('ld a,(iy+9)','cp $ED','jp z,copy_length')
+    verify([0x11,None,None,0x19],9)
+    emit('ld a,(iy+13)','cp $ED','jp z,copy_word')
+    verify([1,None,None,0xeb,0xe1],13)
+    emit('call copy_address','ld e,(iy+14)','ld d,(iy+15)','ld (ix+7),e','ld (ix+6),d',
+         'pop iy','ld hl,17','ld de,103','ld a,10','jp copy_exit',
+         'copy_word:')
+    verify([0x4b,'@',None,0xeb,0xe1],14)
+    emit('call copy_address','ld de,(iy+15)','call load_word',
+         'ld (ix+7),e','ld (ix+6),d','pop iy','ld hl,18','ld de,113','ld a,11','jp copy_exit',
+         'copy_length:')
+    verify([0x5b,'@',None,0x19,0xe5,0x2a,'@',None,0xed,0x5b,'@',None,0xb7,0xed,0x52,0xd1,0xe3,0xc1],10)
+    emit('call copy_sum','push hl','ld de,(iy+11)','call load_word',
+         'pop hl','add.sis hl,de')
+    save(1,'hl')
+    emit('push hl','ld de,(iy+16)','call load_word','push de',
+         'ld de,(iy+20)','call load_word','pop hl','or a','sbc.sis hl,de')
+    save(0,'hl')
+    emit('ld d,h')
+    flags('d')
+    emit('call stack_slot','ld a,(ix+6)',
+         'ld (hl),a','dec hl','ld a,(ix+7)','ld (hl),a','pop de',
+         'dec hl','ld (hl),d','dec hl','ld (hl),e',
+         'pop iy','ld hl,27','ld de,194','ld a,18','copy_exit:',
+         'add a,(ix+27)','ld (ix+27),a','add hl,bc','ld c,l','ld b,h','add iy,de',
+         'jp nc,next_op','jp finished',
+         'copy_reject:', 'push iy','pop hl','pop iy','jp copy_plain',
+         'copy_restore:', 'pop hl','jp copy_plain',
+         'load_word:', 'ld hl,0','ld h,d','ld l,e','ld de,(_fast_read_bias+6)',
+         'add hl,de','ld e,(hl)','inc hl','ld d,(hl)','ret',
+         'copy_sum:', 'ld de,(iy+2)','call load_word','push de',
+         'ld de,(iy+6)','call load_word','pop hl','add.sis hl,de','ret',
+         'stack_slot:', 'ld hl,(_fast_write_bias+9)','ld de,0','ld d,(ix+3)','ld e,(ix+2)',
+         'add hl,de','dec hl','ret',
+         'copy_address:', 'call copy_sum','ld de,(iy+10)','add.sis hl,de')
+    save(1,'hl')
+    emit('push af','pop de','ld a,e','and $11','ld e,a','ld a,h','and $28',
+         'or e','ld e,a','ld a,(ix+5)','and $C4','or e','ld (ix+5),a',
+         'call stack_slot','ld a,(ix+10)','ld (hl),a','dec hl','ld a,(ix+11)','ld (hl),a','ret')
+
+
+def divide(emit,load,save,flags):
+    # Restoring division. Link the carry, compare and subtract paths of
+    # ADD HL,HL / RLA / JR C / CP E / JR C / SUB E / INC L / DJNZ.
+    # The loop contains no stores. Check live bytes including both
+    # displacements before using it on mutable memory. Only accept the
+    # interior of a directly mapped slot, never the four-byte scratch.
+    emit('divide_try:', 'ld a,b','and $3F','dec a','cp $3E','jp nc,mul_plain',
+         'ld a,b','rlca','rlca','and 3','ld de,0','ld e,a',
+         'push hl','ld hl,_fast_read_bias','add hl,de','add hl,de','add hl,de',
+         'ld hl,(hl)','add hl,bc','dec hl','pop de','or a','sbc hl,de',
+         'jp nz,mul_plain','ex de,hl','inc hl')
+    for v in (0x38,3,0xbb,0x38,2,0x93,0x2c,0x10,0xf5):
+        emit('inc hl','ld a,(hl)',f'cp {v}','jp nz,mul_plain')
+    emit('ld a,(ix+6)','dec a','cp 16','jp nc,mul_plain',
+         'lea hl,iy','ld de,859','add hl,de','jp c,mul_plain',
+         'push bc','ld b,(ix+6)','ld c,(ix+27)','ld e,(ix+9)')
+    load(2,'hl')
+    emit('ld a,(ix+4)','div_loop:', 'add.sis hl,hl','rla',
+         'jr c,div_carry','cp e','jr c,div_less',
+         'sub e','inc l','djnz div_sub_again','ld d,49','jr div_sub_end',
+         'div_carry:', 'sub e','inc l','djnz div_carry_again',
+         'ld d,43','jr div_sub_end',
+         'div_less:', 'djnz div_less_again','ld d,46','jr div_finish')
+    # Non-final passes discard flags. The next shift sets carry and
+    # either CP E or SUB E defines all flags before the next exit.
+    for name,t,r in [('sub',54,8),('carry',48,6),('less',51,6)]:
+        emit('div_'+name+'_again:', 'push de',f'ld de,{t}','add iy,de',
+             'pop de',*(['inc c']*(r-6)), 'jr div_again')
+    emit('div_again:',*(['inc c']*6),'jr div_loop',
+         'div_sub_end:', 'ld e,l')
+    # Preserve AF until the flag extraction. Extra refresh on the
+    # eight-instruction path is added after saving flags.
+    emit('div_finish:', 'ld (ix+4),a')
+    save(2,'hl')
+    flags('e')
+    emit('ld (ix+6),b','ld a,d','cp 49','jr nz,div_short',
+         'inc c','inc c','div_short:', 'ld a,c','add a,6','ld (ix+27),a',
+         'ld hl,0','ld l,d','ex de,hl','add iy,de','pop bc','ld hl,10',
+         'add hl,bc','ld c,l','ld b,h','jp next_op')

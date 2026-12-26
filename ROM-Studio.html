@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>ROM Studio · TI8XEMU</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#eaf3ff;background:#09101d;font:16px/1.5 system-ui,sans-serif}
+main{width:min(940px,94%);margin:6vh auto}
+header,section,footer,.row,.actions{display:flex;gap:14px;align-items:center;justify-content:space-between}
+header{padding:12px 2px 24px}
+h1,h2,p{margin:0}h1{font-size:clamp(30px,6vw,52px);letter-spacing:-.05em}h2{font-size:19px}
+small,p,footer{color:#afc4d7}small,footer{font-size:13px}
+b,strong{color:#73efdc;font-family:ui-monospace,monospace}
+header b{letter-spacing:.16em}header svg{width:33%;max-width:230px}
+section{align-items:stretch;display:grid;grid-template-columns:1.7fr 1fr}
+article,aside{background:#101e31;border:1px solid #253950;padding:24px;border-radius:16px;min-width:0}
+button,select{padding:10px 14px;border:1px solid #38526a;color:inherit;background:#1c3046;border-radius:8px;font:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#73efdc}button:disabled{opacity:.45;cursor:default}
+input{accent-color:#73efdc}
+#add,#save{background:#73efdc;color:#09232d;border:0;font-weight:700}
+#drop{border:1px dashed #46827f;border-radius:10px;background:#112937;padding:24px 6px;text-align:center;margin:18px 0}
+#drop.active{border-color:#73efdc;background:#1b3e4b}
+#drop p{font-size:14px;margin-top:8px}
+.row{margin:10px 0;gap:8px}.row select{padding:7px;font-size:14px;max-width:44%}.row span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:14px}
+.row button{border:none;padding:4px 10px;font-weight:bold}
+strong{font-size:32px;display:block;margin:18px 0 0}
+progress{display:block;accent-color:#73efdc;width:100%;height:11px;margin:12px 0}
+label{display:block;margin:18px 0 10px}
+#save{width:100%;margin-top:20px}
+#message{padding:16px 0;color:#ffca84;overflow-wrap:anywhere}
+ol{padding-left:1.5em;color:#c8d6e4;margin-bottom:0}
+li+li{margin-top:8px}
+footer{padding:16px 0}
+@media(max-width:760px){section{grid-template-columns:1fr}article,aside{padding:15px}footer{display:block}}
+</style>
+<main>
+<header><div><b>TI8XEMU</b><h1>ROM Studio</h1><p>Pack your calculator dumps for the TI-84 Plus CE.</p></div>
+<svg viewBox="0 0 200 80" aria-hidden="true" shape-rendering="crispEdges">
+<defs><pattern id="sky" width="1" height="6" patternUnits="userSpaceOnUse"><rect width="1" height="5" fill="#ffc079"/></pattern></defs>
+<circle cx="130" cy="33" r="28" fill="url(#sky)"/>
+<path fill="#30607b" d="M14 68L72 10L110 48L144 14L198 68Z"/>
+<path fill="#72edda" d="M54 28L72 10L86 24L74 20L68 26L66 22Z M132 26L144 14L155 25L142 22Z"/>
+<path fill="#173047" d="M0 68L32 36L59 63L100 22L135 57L163 29L200 68Z"/>
+<path stroke="#50839c" stroke-width="2" d="M0 69H200M32 74H160M75 79H127"/>
+<path fill="#73efdc" d="M20 11h3v3h-3z M45 5h2v2h-2z M174 12h3v3h-3z M10 30h2v2h-2z"/>
+</svg></header>
+<section>
+<article><div class="actions"><h2>ROM library</h2><small id="count">0 of 6 slots</small></div>
+<div id="drop"><button id="add">+ Add ROMs</button>
+<input type="file" id="picker" accept=".rom,.bin" multiple hidden>
+<p>or drop raw .rom or .bin files here</p></div>
+<div id="items"></div>
+<small>Confirm the model for each slot. The original TI-83 and eZ80 CE dumps are unsupported.</small></article>
+<aside><h2>CE archive estimate</h2><strong id="size">—</strong>
+<progress id="meter" value="0" max="1"></progress>
+<p id="stats">Add a ROM to see page savings.</p>
+<label><input id="share" type="checkbox" checked> Share identical pages</label>
+<small>Allow extra room for archive overhead, the launcher, libraries and saves.</small>
+<button id="save" disabled>Download pack</button></aside>
+</section>
+<p id="message" role="status">Files stay in this tab. Only use your own dumps.</p>
+<article><h2>After export</h2>
+<ol><li>Extract the ZIP. Keep the manifest on your computer.</li>
+<li>Back up existing slots and saves. Send <b>TI8XEMU.8xp</b> and all the exported <b>.8xv</b> files to the CE archive together. Shared packs replace the whole shared library.</li>
+<li>Unplug USB, launch TI8XEMU in Cesium and open <b>ROM library</b>.</li></ol></article>
+<footer><span>TI8XEMU · TimmyTurner51</span><span>PolyForm Noncommercial 1.0.0</span></footer>
+</main>
+<script>
+/* Required Notice: TI8XEMU and ROM Studio by TimmyTurner51.
+   https://polyformproject.org/licenses/noncommercial/1.0.0 */
+'use strict';
+const page = 16384, slots = 'ABCDEF', prefix = 'PQSTUV';
+const models = {
+  '84se':['TI-84 Plus SE',128,'SE01'], cse:['TI-84 Plus C SE',256,'CS01'],
+  '82':['TI-82',8,'8201'], '83p':['TI-83 Plus',32,'8301'],
+  '83se':['TI-83 Plus SE',128,'8S01'], '84p':['TI-84 Plus',64,'8401']
+};
+const defaults = ['84se','cse','82','83p','83se','84p'];
+const text = s => new TextEncoder().encode(s);
+const word = n => Uint8Array.of(n,n>>>8);
+const long = n => Uint8Array.of(n,n>>>8,n>>>16,n>>>24);
+function join(...parts) {
+  const result = new Uint8Array(parts.reduce((n,b) => n+b.length,0));
+  let pos=0;
+  for (const b of parts) {result.set(b,pos); pos+=b.length}
+  return result;
+}
+const crcTable = Array.from({length:256},(_,n) => {
+  for(let k=0;k<8;k++) n=(n>>>1)^((n&1)?0xedb88320:0);
+  return n;
+});
+function crc(data) {
+  let n=-1;
+  for(const v of data) n=crcTable[(n^v)&255]^(n>>>8);
+  return (~n)>>>0;
+}
+async function sha(data) {
+  const digest = await crypto.subtle.digest('SHA-256',data);
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+}
+function requireThat(ok,message) {if(!ok) throw new Error(message)}
+function detect(raw) {
+  const possible=defaults.filter(m=>models[m][1]*page===raw.length);
+  requireThat(possible.length,'Unsupported size. Choose a full raw dump.');
+  requireThat(raw.subarray(0,page).some(b=>b!==raw[0]),'Blank first page. Check the dump.');
+  requireThat(![243,237,126,91,195].every((b,i)=>raw[i]===b),'This appears to be an eZ80 CE dump. Choose a Z80 model.');
+  const stamp=String.fromCharCode(raw[100],raw[101]);
+  const model=possible.length===1?possible[0]:stamp==='1.'?'83se':stamp==='2.'?'84se':'';
+  return {possible,model};
+}
+function appvar(name,payload) {
+  const data=join(word(payload.length),payload), len=word(data.length);
+  const body=join(word(13),len,[21],text(name),new Uint8Array(8-name.length),[0,128],len,data);
+  return join(text('**TI83F*'),[26,10,0],new Uint8Array(42),word(body.length),body,word(body.reduce((a,b)=>a+b,0)));
+}
+function build(rows,shared) {
+  shared=shared&&rows.length>1;
+  const files={}, records=[], pool=[], num=n=>String(n).padStart(2,'0');
+  function add(name,bytes) { files[name+'.8xv']=appvar(name,bytes) }
+  function chunks(name,header,pages,map=[]) {
+    for(let i=0;i<pages.length;i+=3)
+      add(name+num(i/3),join(header,[i/3,pages.length],i?[]:map,...pages.slice(i,i+3)));
+  }
+  for(const {slot,model,raw} of rows) {
+    requireThat(model,'Choose the Silver Edition model for slot '+slot+'.');
+    const pages=shared?pool:[], before=pages.length, unique=new Set();
+    const map=new Uint8Array(Math.max(128,raw.length/page));
+    for(let i=0;i<raw.length/page;i++) {
+      const data=raw.subarray(i*page,(i+1)*page);
+      let index=pages.findIndex(p=>p.every((b,j)=>b===data[j]));
+      if(index<0) index=pages.push(data)-1;
+      requireThat(pages.length<=128,'Over 128 distinct pages. Try fewer ROMs or turn off page sharing.');
+      map[i]=index;
+      unique.add(index);
+    }
+    for(let i=raw.length/page;i<map.length;i++) map[i]=map[i%(raw.length/page)];
+    const name='T4'+prefix[slots.indexOf(slot)], header=join(text(models[model][2]),long(crc(raw)));
+    if(shared) files[name+'00.8xv']=join(header,[0,0],map);
+    else chunks(name,header,pages,map);
+    records.push({slot,model,bytes:raw.length,unique_pages:unique.size,added_pages:pages.length-before});
+  }
+  if(shared) {
+    const group=join(text('RP01'),long(crc(join(...pool))));
+    for(const name of Object.keys(files)) files[name]=appvar(name.slice(0,-4),join(files[name],group,[0,pool.length]));
+    chunks('T8D',group,pool);
+  }
+  const transfer=Object.values(files).reduce((n,b)=>n+b.length,0);
+  const sum=k=>records.reduce((n,r)=>n+r[k],0);
+  const report={format:shared?'TI8XEMU/RP01':'TI8XEMU/standalone',roms:records,raw_bytes:sum('bytes'),
+    separate_pages:sum('unique_pages'),stored_pages:sum('added_pages'),variable_bytes:transfer-74*Object.keys(files).length,
+    transfer_bytes:transfer,files:{}};
+  return {files,report};
+}
+// Store the already packed variables in a standard ZIP with fixed dates and no host metadata.
+function zip(files) {
+  const local=[], central=[];
+  let offset=0;
+  for(const [name,data] of Object.entries(files)) {
+    const key=text(name), common=join(word(20),word(0),word(0),word(0),word(33),
+      long(crc(data)),long(data.length),long(data.length),word(key.length),word(0));
+    const header=join(long(0x04034b50),common,key);
+    local.push(header,data);
+    central.push(join(long(0x02014b50),word(20),common,new Uint8Array(10),long(offset),key));
+    offset+=header.length+data.length;
+  }
+  const directory=join(...central);
+  return join(...local,directory,long(0x06054b50),long(0),word(central.length),word(central.length),
+    long(directory.length),long(offset),word(0));
+}
+async function pack(rows,shared) {
+  const {files,report}=build(rows,shared);
+  for(const [i,row] of rows.entries()) {
+    const part='T4'+prefix[slots.indexOf(row.slot)];
+    const map=files[part+'00.8xv'].subarray(84);
+    const pooled=report.format==='TI8XEMU/RP01';
+    for(let j=0;j<row.raw.length/page;j++) {
+      const n=map[j], chunk=Math.floor(n/3);
+      const file=files[(pooled?'T8D':part)+String(chunk).padStart(2,'0')+'.8xv'];
+      const start=84+(!pooled&&!chunk?Math.max(128,row.raw.length/page):0)+(n%3)*page;
+      const stored=file.subarray(start,start+page);
+      requireThat(stored.length===page&&stored.every((v,k)=>v===row.raw[j*page+k]),'Reconstruction failed.');
+    }
+    report.roms[i].sha256=await sha(row.raw);
+  }
+  for(const [name,data] of Object.entries(files)) report.files[name]=await sha(data);
+  files['manifest.json']=text(JSON.stringify(report,null,2)+'\n');
+  return zip(files);
+}
+function studio() {
+  const el=id=>document.getElementById(id);
+  const entries=new Map(), drop=el('drop'), message=el('message'), picker=el('picker');
+  const rows=()=>Array.from(entries.values()).sort((a,b)=>a.slot.localeCompare(b.slot));
+  const size=b=>b>=1048576?(b/1048576).toFixed(2)+' MiB':(b/1024).toFixed(1)+' KiB';
+  function refresh() {
+    el('count').textContent=entries.size+' of 6 slots';
+    el('save').disabled=true;
+    el('meter').value=0;
+    el('size').textContent='—';
+    el('stats').textContent=entries.size?'Check the selected dumps.':'Add a ROM to see page savings.';
+    message.textContent='Files stay in this tab. Only use your own dumps.';
+    if(!entries.size) return;
+    try {
+      const {report:r,files}=build(rows(),el('share').checked);
+      const ratio=r.variable_bytes/r.raw_bytes;
+      el('size').textContent=size(r.variable_bytes);
+      el('meter').value=Math.min(1,ratio);
+      el('stats').textContent=r.stored_pages+' pages · '+Object.keys(files).length+' AppVars · '+
+        (ratio<1?((1-ratio)*100).toFixed(1)+'% saved':'all pages distinct');
+      el('save').disabled=false;
+    } catch(e) {message.textContent=e.message}
+  }
+  function render() {
+    el('items').replaceChildren();
+    for(const row of rows()) {
+      const div=document.createElement('div');
+      div.className='row';
+      const label=document.createElement('b'), file=document.createElement('span');
+      label.textContent=row.slot;
+      file.textContent=file.title=row.name;
+      const menu=document.createElement('select');
+      menu.setAttribute('aria-label','Model for slot '+row.slot);
+      if(!row.model) menu.add(new Option('Choose model',''));
+      for(const m of row.possible) menu.add(new Option(models[m][0],m));
+      menu.value=row.model;
+      menu.onchange=()=>{row.model=menu.value;refresh()};
+      const remove=document.createElement('button');
+      remove.textContent='×';
+      remove.setAttribute('aria-label','Remove slot '+row.slot);
+      remove.onclick=()=>{entries.delete(row.slot);render()};
+      div.append(label,file,menu,remove);
+      el('items').append(div);
+    }
+    refresh();
+  }
+  async function add(files) {
+    const errors=[];
+    for(const file of files) {
+      try {
+        requireThat(entries.size<6,'All six slots are in use.');
+        requireThat(file.size<=4194304,'Dump exceeds 4 MiB.');
+        const raw=new Uint8Array(await file.arrayBuffer());
+        const {possible,model}=detect(raw);
+        const wanted=slots[defaults.indexOf(model||possible[0])];
+        const slot=entries.has(wanted)?[...slots].find(s=>!entries.has(s)):wanted;
+        requireThat(slot,'All six slots are in use.');
+        entries.set(slot,{slot,raw,possible,model,name:file.name});
+      } catch(e) {errors.push(file.name+' — '+e.message)}
+    }
+    render();
+    if(errors.length) message.textContent=errors.join(' · ');
+  }
+  el('add').onclick=()=>picker.click();
+  picker.onchange=()=>{add([...picker.files]);picker.value=''};
+  drop.ondragover=e=>{e.preventDefault();drop.classList.add('active')};
+  drop.ondragleave=()=>drop.classList.remove('active');
+  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('active');add([...e.dataTransfer.files])};
+  el('share').onchange=refresh;
+  el('save').onclick=async()=>{
+    el('save').disabled=true;
+    try {
+      requireThat(globalThis.crypto?.subtle,'Open the local HTML file in a current desktop browser.');
+      const bytes=await pack(rows(),el('share').checked);
+      const link=document.createElement('a');
+      link.href=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
+      link.download='TI8XEMU-ROMs.zip';
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+      message.textContent='Pack verified. Extract TI8XEMU-ROMs.zip before transferring.';
+    } catch(e) {message.textContent=e.message}
+    finally {el('save').disabled=!entries.size}
+  };
+}
+if(typeof document!=='undefined') studio();
+</script>
+</html>
