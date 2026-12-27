@@ -780,7 +780,7 @@ _Static_assert(sizeof(int) == 3 && offsetof(Z80, pc) == 0 &&
     offsetof(Z80, b) == 6 && offsetof(Z80, l) == 11 &&
     offsetof(Z80, a_) == 12 && offsetof(Z80, l_) == 19 &&
     offsetof(Z80, r) == 27, "Update gen_fast.py for this CPU layout");
-extern void jit_sample(uint16_t pc);
+extern void jit_sample(uint16_t pc,uint16_t sp,int slice);
 extern int fast_dispatch(Z80 *c, int remaining);
 extern uint8_t fast_back(const uint8_t *src, uint8_t *dst, unsigned n);
 extern uint8_t fast_copy(const uint8_t *src, uint8_t *dst, unsigned n);
@@ -1143,7 +1143,7 @@ void z80_run(Z80 *c, uint32_t target) {
             g_fast_cycles += (unsigned)(n + left);
             if (left >= 0) {
 #if JIT
-                if(g_emu_core==EMU_CORE_FAST)jit_sample(c->pc);
+                if(g_emu_core==EMU_CORE_FAST)jit_sample(c->pc,c->sp,n);
 #endif
                 return;
             }

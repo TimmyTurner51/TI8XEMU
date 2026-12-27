@@ -70,6 +70,18 @@ def descriptors(emit,meta,entries):
     emit('public _jit_put','_jit_put:','push hl','push de','push af',
          "ex af,af'",'push af','ld de,0','ld d,h','ld e,l','ld a,(ix+4)',
          'call fast_store','pop af',"ex af,af'",'pop af','pop de','pop hl','ret')
+    # Only a full, directly mapped stack word in the high page is
+    # eligible. All failure exits restore the dispatcher's BC and HL.
+    emit('public _jit_retcheck','_jit_retcheck:',
+         'ld a,(ix+3)','cp $c0','ret c','cp $ff',
+         'jr nz,ret_not_top','ld a,(ix+2)','cp $fe','ccf','ret c',
+         'ret_not_top:','push hl','push bc','ld hl,(_fast_read_bias+9)',
+         'ld a,h','or l','jr z,ret_miss','ld bc,0','ld b,(ix+3)','ld c,(ix+2)',
+         'add hl,bc','ld a,(hl)','cp e','jr nz,ret_miss','inc hl',
+         'ld a,(hl)','cp d','jr nz,ret_miss','pop bc','pop hl','ret',
+         'ret_miss:','pop bc','pop hl','scf','ret',
+         'public _jit_retpop','_jit_retpop:',
+         'ld a,(ix+2)','add a,2','ld (ix+2),a','ret nc','inc (ix+3)','ret')
     # A complete CALL/RET leaf requires a contiguous writable stack.
     # A carry miss must leave the dispatch fetch pointer intact.
     emit('public _jit_spcheck','_jit_spcheck:', 'bit_sp:', 'ld a,(ix+3)','cp $C0','ret c',
