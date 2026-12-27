@@ -65,12 +65,23 @@ def emit_blocks(emit,load,save,flags):
          'ld hl,(_fast_write_bias+9)','ld a,h','or l','jp z,copy_restore',
          'pop hl','push iy','push hl','pop iy')
     def verify(seq,off=0):
-        for i,t in enumerate(seq,off):
+        # Compare fixed opcode runs as native 24-bit words. Never read
+        # beyond the verified span or across a variable guest operand.
+        i=off
+        while i<off+len(seq):
+            chunk=seq[i-off:i-off+3]
+            if len(chunk)==3 and all(isinstance(v,int) for v in chunk):
+                emit(f'ld hl,(iy+{i})',f'ld de,{int.from_bytes(bytes(chunk),"little")}',
+                     'or a','sbc hl,de','jp nz,copy_reject')
+                i+=3
+                continue
+            t=chunk[0]
             if t=='@':
                 # Word starts in 8000h..AEFFh, never touches the stack.
                 emit(f'ld a,(iy+{i+1})','sub $80','cp $2F','jp nc,copy_reject')
             elif t is not None:
                 emit(f'ld a,(iy+{i})',f'cp {t}','jp nz,copy_reject')
+            i+=1
     verify([0xed,0x5b,'@',None,0x19],4)
     verify(['@'],2)
     emit('ld a,(iy+9)','cp $ED','jp z,copy_length')

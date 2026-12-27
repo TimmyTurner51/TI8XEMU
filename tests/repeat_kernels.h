@@ -3,12 +3,15 @@
  * isolated stack, without executing another guest instruction. */
 static unsigned plan_pc,span_pc,fb,prev,older,probe,cache;
 static unsigned native_index,stack_top;
+static unsigned fast_pc,model_pc,counters,latches,link_data,key_row;
+enum { PORT_CASES=20 };
 enum { PLANS=512*8, SPANS=12*2*2*8, PROBES=42 };
 static void native_word(unsigned at,unsigned value){
     for(unsigned j=0;j<3;j++)mem_poke_byte(at+j,value>>(8*j));
 }
 static void native_case(void){
     static unsigned row,mask,flags,room,changed;
+    static unsigned counter_at,expected,read_value,is_out;
     static unsigned char planes[3][14];
     const unsigned bases[]={fb,prev,older};
     unsigned ram=mem_peek_long(rdbase+9);
@@ -30,11 +33,21 @@ static void native_case(void){
                 }
             }
             if((cpu.registers.A!=0)!=changed)exit(83);
-        }else if((cpu.registers.A!=0)!=changed)exit(84);
+        }else if(i<=PLANS+SPANS+PROBES){
+            if((cpu.registers.A!=0)!=changed)exit(84);
+        }else{
+            unsigned count=mem_peek_long(counter_at)|(unsigned)mem_peek_byte(counter_at+3)<<24;
+            if(count!=expected || mem_peek_byte(g+4)!=read_value ||
+               mem_peek_short(g)!=0xd902 || cpu.registers.HL ||
+               mem_peek_byte(g+5)!=0xa5 || (is_out && mem_peek_byte(key_row)!=read_value)){
+                fprintf(stderr,"Port dispatch mismatch at %u, count %u vs %u\n",i-1,count,expected);
+                exit(85);
+            }
+        }
     }
-    if(i==PLANS+SPANS+PROBES){
-        fprintf(stderr,"Native checks passed: %u plans, %u LCD spans, %u loop probes\n",
-                PLANS,SPANS,PROBES);
+    if(i==PLANS+SPANS+PROBES+PORT_CASES){
+        fprintf(stderr,"Native checks passed: %u plans, %u LCD spans, %u loop probes, %u port cases\n",
+                PLANS,SPANS,PROBES,PORT_CASES);
         exit(0);
     }
     unsigned sp=stack_top,entry;
@@ -74,7 +87,7 @@ static void native_case(void){
         }
         unsigned args[]={ram,ram+32,m,1,count,gray};
         for(unsigned j=0;j<6;j++)native_word(sp+3+3*j,args[j]);
-    }else{
+    }else if(i<PLANS+SPANS+PROBES){
         entry=probe;
         unsigned k=i-PLANS-SPANS,id=0x12345678;
         unsigned slot=cache+46*((id^(id>>18))&63);
@@ -86,6 +99,27 @@ static void native_case(void){
         changed=k<41;
         native_word(sp+3,ram);native_word(sp+6,41);
         native_word(sp+9,id);native_word(sp+12,id>>24);
+    }else{
+        /* Run exactly IN or OUT. Cover every carry boundary in the
+         * 32-bit port counters and check that OUT never counts a read. */
+        static const unsigned initial[]={0x12345678,255,65535,0xffffff,0xffffffff};
+        static const unsigned ports[]={0,9,0x45,1};
+        unsigned k=i-PLANS-SPANS-PROBES,p=ports[k/5],value=initial[k%5];
+        entry=fast_pc;
+        is_out=p==1;
+        mem_poke_byte(model_pc,is_out?0:5);
+        mem_poke_byte(ram+0x1900,is_out?0xd3:0xdb);
+        mem_poke_byte(ram+0x1901,p);
+        native_word(g,0xd900);
+        read_value=0x73+k;
+        mem_poke_byte(key_row,0);
+        mem_poke_byte(g+4,is_out?read_value:0);
+        mem_poke_byte(g+5,0xa5);
+        if(!is_out)mem_poke_byte(p?latches+p:link_data,read_value);
+        counter_at=counters+4*p;
+        native_word(counter_at,value);mem_poke_byte(counter_at+3,value>>24);
+        expected=value+!is_out;
+        native_word(sp+3,g);native_word(sp+6,-11);
     }
     native_index++;
     cpu.registers.SPL=sp;

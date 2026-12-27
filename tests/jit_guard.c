@@ -34,8 +34,68 @@ static unsigned timed_checks;
 /* A single sample at any of the five instruction boundaries must be
  * enough to publish either loop. Then edit the logic opcode in place. */
 static unsigned stride_pc,stride_hits;
+
+/* Vary both the physical RAM backing and the word address, including
+ * a split at BFFF. Record both bytes after each guest instruction. */
+static void word_case(unsigned n){
+    static const unsigned at[]={0x8000,0x81ff,0xbeff,0xbf00,0xbffe,0xbfff};
+    static unsigned low,high;
+    if(n){
+        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
+        fputc(mem_peek_byte(low),out);fputc(mem_peek_byte(high),out);
+    }
+    if(n==24){
+        if(fclose(out))exit(96);
+        if(mem_peek_byte(mode)==1){native_case();return;}
+        exit(0);
+    }
+    unsigned ram=mem_peek_long(rdbase+9),data=ram+(n&1)*16384;
+    unsigned addr=at[n/4];
+    host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
+    host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
+    low=data+addr-0x8000;high=addr==0xbfff?ram:low+1;
+    mem_poke_byte(low,n+1);mem_poke_byte(high,n+17);
+    unsigned char code[]={n&2?0x22:0x2a,addr,addr>>8,0x76};
+    for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(ram+0x1a00+j,code[j]);
+    unsigned char state[52]={0};
+    state[1]=0xda;state[2]=0xd0;state[3]=0xff;
+    state[10]=0x34;state[11]=0x67;state[30]=1;state[34]=255;
+    state[36]=(10000-16)&255;state[37]=(10000-16)>>8;
+    for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
+    checkpoints++;
+}
+
+/* Execute each pair, replace its second byte in place, and check the
+ * instruction boundary with short budgets. A longer slice takes the
+ * direct edge and then halts. The output includes a possible DE store. */
+static void family_case(unsigned n){
+    static const unsigned char pairs[][2]={{0x54,0x5d},{0x7c,0xb5},{0x27,0x12}};
+    static const unsigned budget[]={1,4,5,8,11,257};
+    unsigned ram=mem_peek_long(rdbase+9),data=mem_peek_long(rdbase+6);
+    if(n>576){word_case(n-576);return;}
+    if(n){
+        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
+        fputc(mem_peek_byte(data+0x127),out);
+        fputc(mem_peek_byte(data+0x128),out);
+    }
+    if(n==576){word_case(0);return;}
+    unsigned idx=n/2,kind=idx%3,v=idx/18,pc=0xd800+8*kind;
+    unsigned t=budget[(idx/3)%6];
+    unsigned char code[]={pairs[kind][0],n%2?0:pairs[kind][1],0x76,0};
+    for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(ram+(pc&16383)+j,code[j]);
+    mem_poke_byte(data+0x127,0xa5);mem_poke_byte(data+0x128,0x5a);
+    unsigned char state[52]={0};
+    state[0]=pc;state[1]=pc>>8;state[2]=0xd0;state[3]=0xff;
+    state[4]=v*17;state[5]=v*19;state[8]=0x81;state[9]=0x27;
+    state[10]=v*11;state[11]=v*13;state[27]=0xfe;
+    state[30]=1;state[34]=255;
+    state[36]=10000-t;state[37]=(10000-t)>>8;
+    for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
+    checkpoints++;
+}
 static void stride_case(unsigned n){
     static unsigned before,cell;
+    if(n>30){family_case(n-30);return;}
     unsigned i=n/3,k=n%3;
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
@@ -49,9 +109,7 @@ static void stride_case(unsigned n){
     }
     if(i==10){
         fprintf(stderr,"Loop entries %u\n",stride_hits);
-        if(fclose(out))exit(96);
-        if(mem_peek_byte(mode)==1){native_case();return;}
-        exit(0);
+        family_case(0);return;
     }
     unsigned ram=mem_peek_long(rdbase+9),rom=mem_peek_long(rdbase);
     unsigned pc=0xd100+i*48;
@@ -296,6 +354,12 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_fast_dispatch"))fast_pc=addr;
+        if(!strcmp(sym,"_model"))model_pc=addr;
+        if(!strcmp(sym,"_g_port_reads"))counters=addr;
+        if(!strcmp(sym,"_g_portreg"))latches=addr;
+        if(!strcmp(sym,"_g_link_data"))link_data=addr;
+        if(!strcmp(sym,"_g_keypad_row"))key_row=addr;
         if(!strcmp(sym,"_fast_span"))span_pc=addr;
         if(!strcmp(sym,"_gray_plan"))plan_pc=addr;
         if(!strcmp(sym,"_g_fb"))fb=addr;
@@ -320,6 +384,7 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_emu_on_frame"))frame=addr;
     }
     fclose(map);
+    if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;
     if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;
     if(!stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
        !chain || !read_bias || !dirty || !rdbase)return 4;

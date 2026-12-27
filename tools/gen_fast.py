@@ -204,7 +204,7 @@ def stack_ptr(bias, slow):
          f'ld hl,(_fast_{bias}_bias+9)','ld a,h','or l',f'jr z,{slow}','add hl,de')
 def push(src):
     done=f'stack_end_{op}'
-    if op!=0xcd:
+    if op not in (0xcd,0xc7):
         # PUSH is also a relocatable template. All branch targets are
         # internal to it, and the top-page operand is refreshed per map.
         emit('ld a,(ix+3)','inc a',f'jr nz,push_full_{op}',
@@ -245,7 +245,7 @@ def flags(xy='h',*,keep_code=False):
     # Select just bits 3 and 5 from the source with a masked XOR.
     # Ordinary ALU operations can leave the mapped code pointer in HL.
     if xy=='h' and keep_code and op in (
-            0x04,0x05,0x0c,0x0d,0x14,0x15,0x1c,0x1d,0x24,0x25,0x2c,0x2d,
+            0x04,0x05,0x0d,0x14,0x15,0x1c,0x1d,0x24,0x25,0x2c,0x2d,
             0x80,0x81,0x82,0x83,0x84,0x85,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8f,
             0x90,0x91,0x92,0x93,0x94,0x95,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9f,
             0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa8,0xa9,0xaa,0xab,0xac,0xad,
@@ -260,7 +260,7 @@ def flags(xy='h',*,keep_code=False):
         # Preserve H (result) and DE (address). L holds the eZ80 F
         # byte until the masked XOR replaces just the two guest bits.
         emit('push af','pop hl',f'ld a,{xy}','xor l','and $28','xor l','ld (ix+5),a')
-for ticks in (6,7,10):
+for ticks in (6,7,8,10):
     emit(f'linear_done_{ticks}:','inc (ix+27)',f'ld de,{ticks}','add iy,de','jp nc,linear_next','jp finished')
 emit('cold_flags:','push af','pop de','ld a,d','xor e','and $28','xor e','ld (ix+5),a','ret',
      'cold_flags_h:','push af','pop hl','ld a,h','xor l','and $28','xor l','ld (ix+5),a','ret')
@@ -270,6 +270,8 @@ def end(t):
         from jit_templates import mark
         mark(asm,op,t,jit_meta)
     times.add(t)
+    if op in (0x22,0x2a) and len(table)==op+1:
+        emit(f'word_retire_{op}:')
     if op==0x11 and len(table)==op+1:
         # HL still points at byte three. A fourth contiguous byte
         # is guaranteed, including the cross-page scratch path.
@@ -293,11 +295,11 @@ def end(t):
         # common arithmetic and register handlers.
         # Rare register handlers share the existing retirement path.
         # Keep the linear fallthroughs sampled in the OS and game hot.
-        if linear and op in (0x00,0x01,0x03,0x04,0x05,0x06,0x0b,0x0c,0x0d,0x0e,0x13,0x14,0x15,0x16,0x1b,0x1c,0x1d,0x1e,
+        if linear and op in (0x00,0x01,0x03,0x04,0x05,0x06,0x0b,0x0d,0x0e,0x13,0x14,0x15,0x16,0x1c,0x1d,0x1e,
                               0x25,0x26,0x2f,0x37,0x3f,
                               0x41,0x42,0x44,0x47,0x4b,0x4d,0x4f,0x54,0x57,0x58,0x59,0x5d,0x5f,0x60,0x67,0x69,0x6f,
                               0x80,0x81,0x82,0x83,0x84,0x87,0x8a,0x8c,0x8d,
-                              0x90,0x91,0x92,0x93,0x94,0x95,0x9a,0x9c,0x9d,0x9f,0xa1,0xa2,0xa3,
+                              0x90,0x91,0x92,0x93,0x94,0x95,0x9a,0x9f,0xa1,0xa2,0xa3,
                               0xa8,0xa9,0xb4,0xb5,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xc6,0xd6,0xee,0xf6):
             emit(f'jp linear_done_{t}')
             return
@@ -312,7 +314,8 @@ def end(t):
         if not linear and op not in (
                 0xcd,0xc9,0x18,0x20,0x28,0x30,0x38,0x10,0x19,0x29,0x7e,0x77,
                 0xfd,0xdd,0xc3,0x3a,0xfe,0xb7,0xd3,0xdb,0xc5,0xc1,0xd5,0xd1,
-                0xe5,0xe1,0xf5,0xf1,0x23,0x2b,0x1a,0xeb,0xc2,0xca):
+                0xe5,0xe1,0xf5,0xf1,0x23,0x2b,0x1a,0xeb,0xc2,0xca,
+                0x12,0x22,0x2a,0xbe):
             emit(f'jp done_{t}')
             return
         emit('inc (ix+27)',f'ld de,{t}','add iy,de',
@@ -354,6 +357,18 @@ for op in range(256):
              'ld a,b','cp $18','jp z,fallback','op_cd_single:')
     if op==0: end(4)
     elif 0x40<=op<0x80 and op!=0x76:
+        # LD D,H / LD E,L and LD A,H / OR L have no intervening bus
+        # side effects. Only skip the second lookup with time for it.
+        if op in (0x54,0x7c):
+            second=0x5d if op==0x54 else 0xb5
+            emit('inc hl','ld a,(hl)','dec hl',f'cp {second}',f'jr nz,single_{op}',
+                 'ld a,iyh','inc a',f'jr z,single_{op}',
+                 'inc.sis bc','inc hl','inc (ix+27)')
+            if op==0x54:
+                get(4);put(2);get(5);put(3)
+            else:
+                get(4);emit('or (ix+11)');put(7);flags(keep_code=True)
+            emit('jp linear_done_8',f'single_{op}:')
         if r!=s: get(s); put(r)
         end(7 if 6 in (r,s) else 4)
     elif 0x80<=op<0xc0 or op&0xc7==0xc6:
@@ -453,8 +468,19 @@ for op in range(256):
         end(13 if p==3 else 7)
     elif op in (0x22,0x2a):
         emit('call fetch16')
-        if op==0x22:emit('call write16')
-        else:emit('call read16');save(2)
+        # Only the fixed handler uses the inline word path. The JIT
+        # copies the original generic call, since an external branch
+        # cannot move with the template. A split word stays on the bus.
+        kind='write' if op==0x22 else 'read'
+        emit('ld a,d','sub $80','cp $3F',f'jr nc,word_generic_{op}',
+             f'ld hl,(_fast_{kind}_bias+6)','ld a,h','or l',f'jr z,word_generic_{op}',
+             'add hl,de')
+        if op==0x22:
+            emit('ld a,(ix+11)','ld (hl),a','inc hl','ld a,(ix+10)','ld (hl),a')
+        else:
+            emit('ld a,(hl)','ld (ix+11),a','inc hl','ld a,(hl)','ld (ix+10),a')
+        emit(f'jr word_retire_{op}',f'word_generic_{op}:',f'call {kind}16')
+        if op==0x2a:save(2)
         end(16)
     elif op&0xcf==9:
         if op==0x29:emit('inc hl','ld a,(hl)','dec hl','cp $87','jp z,mul_try','cp $17','jp z,divide_try','mul_plain:')
@@ -550,8 +576,15 @@ for op in range(256):
         emit('push de');push('bc');emit('pop de')
         emit('ld b,d','ld c,e');end(17)
     elif op==0x27:
-        emit('ld h,(ix+4)','ld l,(ix+5)','push hl','pop af','daa','ld (ix+4),a')
-        flags();end(4)
+        # Decimal code often stores its result immediately. Retire DAA
+        # first, preserving HL for the lookahead and the event boundary.
+        # The JIT copies only the arithmetic span, never this direct edge.
+        emit('ld d,(ix+4)','ld e,(ix+5)','push de','pop af','daa','ld (ix+4),a')
+        flags(keep_code=True)
+        from jit_templates import mark
+        mark(asm,op,4,jit_meta)
+        emit('inc (ix+27)','ld de,4','add iy,de','jp c,finished',
+             'inc hl','ld a,(hl)','cp $12','jp nz,next_op','inc.sis bc','jp op_12')
     elif op in (0x2f,0x37,0x3f):
         if op==0x37:emit('inc hl','ld a,(hl)','dec hl','cp $CB','jp z,div_try','scf_plain:')
         emit('ld a,(ix+5)','and $C4','ld e,a','ld a,(ix+4)')
@@ -631,22 +664,25 @@ for op in range(256):
              # IN A,(04) followed by BIT 3,A. Read the live ON line and
              # retire only IN. Keep the regular BIT/interrupt boundary.
              'inc hl','inc hl','ld a,(hl)','cp $5F','jp nz,fallback',
-             'inc.sis bc','ld hl,(_g_port_reads+16)','inc hl','ld (_g_port_reads+16),hl',
-             'ld de,0','or a','sbc hl,de','jr nz,in_level','ld hl,_g_port_reads+19','inc (hl)',
-             'in_level:','ld a,(_g_on_pressed)','or a','ld a,(_g_int_status)',
+             'inc.sis bc','ld hl,_g_port_reads+16','call count_in','ld a,(_g_on_pressed)','or a','ld a,(_g_int_status)',
              'jp nz,in_done','or 8','jp in_done','in_normal:','dec hl')
         emit('extern _model','call fetch','ld e,a','ld a,(_model)','or a','jr z,in_se','cp 5','ld a,e','jp nz,in_generic',
+             # CSE boot polls the link latch and ports 09h and 45h. Keep
+             # the full 32-bit counters, including the high byte on wrap.
+             'or a','jr z,cse_link_in','cp 9','jr z,cse_latch_in','cp $45','jp z,poll_45',
              'cp 6','jr z,in_bank','cp 14','jr z,in_high','cp 15','jp nz,in_generic',
              'ld a,(_g_portreg+15)','jp in_done','in_high:','ld a,(_g_portreg+14)','jp in_done',
-             'in_bank:','ld a,(_g_bank_a_page)','jp in_done','in_se:','ld a,e','cp $11','jp z,t6_read','or a','jp z,link_read','cp 2','jp z,status_read')
+             'in_bank:','ld a,(_g_bank_a_page)','jp in_done',
+             'cse_link_in:','ld hl,_g_port_reads','call count_in','ld a,(_g_link_data)','jp in_done',
+             'cse_latch_in:','ld hl,_g_port_reads+36','call count_in','ld a,(_g_portreg+9)','jp in_done',
+             'count_in:','inc (hl)','ret nz','inc hl','inc (hl)','ret nz','inc hl','inc (hl)','ret nz','inc hl','inc (hl)','ret',
+             'in_se:','ld a,e','cp $11','jp z,t6_read','or a','jp z,link_read','cp 2','jp z,status_read')
         for port,name in [(0x20,'_g_portreg+32'),(9,'_g_portreg+9'),(0x21,'_g_port21'),(6,'_g_bank_a_page')]:
             emit(f'cp {port}',f'jr nz,in_next_{port}',f'ld a,({name})','jp in_done',f'in_next_{port}:')
         # The SE polls the ordinary port latch 45h. Preserve port read
         # count and the current value, even after guest writes.
         emit('cp $45','jr nz,in_generic',
-             'ld hl,(_g_port_reads+276)','inc hl','ld (_g_port_reads+276),hl',
-             'ld de,0','or a','sbc hl,de','jr nz,poll_counted',
-             'ld hl,_g_port_reads+279','inc (hl)','poll_counted:',
+             'poll_45:','ld hl,_g_port_reads+276','call count_in',
              'ld a,(_g_portreg+$45)','jp in_done')
         emit('in_generic:','dec.sis bc','dec.sis bc','ld hl,_g_dbg_cur_pc','ld (hl),c','inc hl','ld (hl),b',
              'inc.sis bc','inc.sis bc','ld e,a','ld d,(ix+4)',

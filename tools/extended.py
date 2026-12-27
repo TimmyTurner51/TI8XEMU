@@ -28,7 +28,10 @@ def extras(emit, end, load, save, flags):
          'ei_stop:', 'ld (ix+32),1','jp finished')
     # Port 03 masks and acknowledges pending bits together, so OUT
     # cannot assert an interrupt. Only direct flash mappings bypass C.
-    emit('op_out:', 'call fetch','ld e,a','ld a,(_model)','or a','ld a,e','jp nz,out_model','cp 6','jp nz,out_device',
+    emit('op_out:', 'call fetch','ld e,a','ld a,(_model)','or a','ld a,e','jp nz,out_model','cp 6','jr z,out_bank',
+         # Port 01 only changes the keyboard row latch.
+         'dec a','jr nz,out_other','ld a,(ix+4)','ld (_g_keypad_row),a','jp done_11',
+         'out_other:','inc a','jp out_device','out_bank:',
          'bit 7,(ix+4)','jp nz,out_device','ld a,(_g_mem_mode)','or a','ld a,6','jp nz,out_device',
          'ld a,(_g_bank_a_page)','cp (ix+4)','jp z,done_11',
          'ld hl,3','ld h,(ix+4)','page_direct:','mlt hl','ld de,_g_page_ptr','add hl,de',
@@ -161,8 +164,8 @@ def extras(emit, end, load, save, flags):
          'ld a,(ix+6)','and $A8','or 2','io_flags:', 'ld (ix+5),a','inc (ix+27)')
     end(16)
 
-    emit('do_ed:', 'call fetch','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $B0','jp z,short_ldir','cp $5B','jp z,ed_91',
-         'cp $52','jp z,ed_82','cp $A0','jp z,ed_160','cp $4D','jr nz,ed_other',
+    emit('do_ed:', 'call fetch','cp $5B','jp z,ed_91','cp $B0','jp z,short_ldir',
+         'cp $A0','jp z,ed_160','cp $52','jp z,ed_82','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $4D','jr nz,ed_other',
          'ld a,(_g_int_line)','or a','jp nz,index_back',
          'ld a,(ix+29)','ld (ix+28),a','ld a,(ix+35)','or a','jr z,no_depth','dec (ix+35)',
          'no_depth:', 'call stack_pop','ld b,d','ld c,e','inc (ix+27)')

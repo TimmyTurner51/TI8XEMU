@@ -12,10 +12,14 @@ def mark(asm,op,t,metadata):
     if not (allowed or byte or word):
         return
     start=asm.index(f'op_{op:02x}:')+1
-    if byte or word:
+    if op in (0x22,0x2a):
+        start=asm.index(f'word_generic_{op}:')+1
+    elif byte or word:
         start=len(asm)-asm[::-1].index('\tinc.sis bc')
     elif op&0xcf==0xc5:
         start=asm.index(f'ordinary_{op}:')+1
+    elif op in (0x54,0x7c):
+        start=asm.index(f'single_{op}:')+1
     elif op==0x47:
         start=asm.index("byte_plain:")+1
     elif op==0xb7:
