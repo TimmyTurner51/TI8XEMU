@@ -22,6 +22,8 @@ static void host_pointer(unsigned addr,unsigned ptr){
     mem_poke_byte(dirty,1);
     for(unsigned j=0;j<3;j++)mem_poke_byte(addr+j,ptr>>(8*j));
 }
+#include "repeat_kernels.h"
+
 /* Warm a RAM parent and its predicted successor, then edit one byte.
  * Sweep both 16-byte windows, including the opcode, JP condition and
  * target. Also check short children and writes to the next opcode. */
@@ -48,6 +50,7 @@ static void stride_case(unsigned n){
     if(i==10){
         fprintf(stderr,"Loop entries %u\n",stride_hits);
         if(fclose(out))exit(96);
+        if(mem_peek_byte(mode)==1){native_case();return;}
         exit(0);
     }
     unsigned ram=mem_peek_long(rdbase+9),rom=mem_peek_long(rdbase);
@@ -251,6 +254,7 @@ static void run_case(void){
     checkpoints++;pops=retpops;
 }
 void observe_jit(unsigned pc){
+    if(native_index){if(pc==frame)native_case();return;}
     if(pc==frame)run_case();
     if(checkpoints>BASE_CASES){
         /* Time just the successful checks on identical 16-byte blocks.
@@ -292,6 +296,13 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_fast_span"))span_pc=addr;
+        if(!strcmp(sym,"_gray_plan"))plan_pc=addr;
+        if(!strcmp(sym,"_g_fb"))fb=addr;
+        if(!strcmp(sym,"_lcd_prev"))prev=addr;
+        if(!strcmp(sym,"_lcd_older"))older=addr;
+        if(!strcmp(sym,"_loop_diff"))probe=addr;
+        if(!strcmp(sym,"_loop_cache"))cache=addr;
         if(!strcmp(sym,"_g_wrbase"))write_base=addr;
         if(!strcmp(sym,"_fast_write_bias"))write_bias=addr;
         if(!strcmp(sym,"_jit_stride"))stride_pc=addr;
@@ -309,6 +320,7 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_emu_on_frame"))frame=addr;
     }
     fclose(map);
+    if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;
     if(!stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
        !chain || !read_bias || !dirty || !rdbase)return 4;
     /* The CPU record lives on the CE stack before Start Emulator. */

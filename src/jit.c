@@ -996,7 +996,7 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
     /* Keep bursts of adjacent samples for admission, but avoid paying
      * for a new decode on every long native run. Dirty slots and pending
      * edges above still receive service at every dispatch boundary. */
-    if(slice>=2048 && (sample_phase++&12))return;
+    if(!slice || (slice>=2048 && (sample_phase++&12)))return;
     unsigned page=pc>>14,off=pc&16383;
     if(off<32 || off>16384-48 || !g_rdbase[page])return;
 #if CHAIN && RAMJIT

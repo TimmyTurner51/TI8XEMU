@@ -2,27 +2,31 @@
  * a verified instruction stream may bypass the port bus. */
 /* Match longer loop bodies by fingerprint without bundling guest routines.
  * These checks only select optimizations. Memory bounds are checked separately. */
-static __attribute__((noinline)) bool loop_diff(const uint8_t *p, unsigned n, uint32_t expected){
-    /* Cache the matching bytes from this guest, never a pointer to mutable
-     * guest memory. A write that changes the loop forces a fresh check. */
-    static struct { uint32_t id; uint8_t data[41]; } known[64];
+/* The eZ80 cache probe checks both the ID and the current guest bytes.
+ * Only unrecognized loops come through the C matcher. */
+typedef struct { uint32_t id; uint8_t size, data[41]; } LoopEntry;
+_Static_assert(sizeof(LoopEntry)==46 && offsetof(LoopEntry,data)==5,
+               "Update loop probe in native.py");
+LoopEntry loop_cache[64];
+extern bool loop_diff(const uint8_t *p, unsigned n, uint32_t expected);
+bool loop_cold(const uint8_t *p, unsigned n, uint32_t expected){
     unsigned slot = (uint8_t)(expected ^ (expected >> 18)) & 63;
-    if(n>sizeof known[0].data)return true;
-    if(known[slot].id==expected)return memcmp(known[slot].data,p,n)!=0;
+    if(!n || n>sizeof loop_cache[0].data)return true;
     uint32_t h=2166136261UL;
     for(unsigned i=0;i<n;i++)h=(h^p[i])*16777619UL;
     if(h!=expected)return true;
-    memcpy(known[slot].data,p,n);
-    known[slot].id=expected;
+    memcpy(loop_cache[slot].data,p,n);
+    loop_cache[slot].size=n;
+    loop_cache[slot].id=expected;
     return false;
 }
 extern uint32_t g_port_reads[256];
 static __attribute__((noinline)) bool match_addr(const uint8_t *q,uint16_t a){
     return q[0]==(uint8_t)a && q[1]==(uint8_t)(a>>8);
 }
-static __attribute__((noinline)) unsigned off14(uint16_t a){return a&16383u;}
-static __attribute__((noinline)) const uint8_t *slot_rd(uint16_t a){return g_rdbase[a>>14];}
-static __attribute__((noinline)) uint8_t *slot_wr(uint16_t a){return g_wrbase[a>>14];}
+extern unsigned off14(uint16_t a);
+extern const uint8_t *slot_rd(uint16_t a);
+extern uint8_t *slot_wr(uint16_t a);
 static __attribute__((noinline)) uint8_t *ram_dst(uint16_t a,uint16_t pc){
     uint8_t *d=slot_wr(a);
     return (d && d==slot_rd(a) && d!=slot_wr(pc))?d:NULL;

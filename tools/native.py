@@ -95,6 +95,32 @@ def native(emit):
          'exx','ld hl,12','ld h,a','mlt hl','ld bc,$D62C00','add hl,bc',
          'ld bc,12','ldir','exx',
          'djnz gray_byte','exx','pop iy','pop ix','ret')
+    # The C ABI pushes each argument in three-byte slots. Resolve the
+    # top two address bits into one of four three-byte page pointers.
+    # Keep the offset zero-extended, including after a guest wrap.
+    emit('public _slot_rd','public _slot_wr','public _off14',
+         '_slot_rd:','ld de,_g_rdbase','jr slot_base',
+         '_slot_wr:','ld de,_g_wrbase','slot_base:','ld hl,4','add hl,sp',
+         'ld a,(hl)','rlca','rlca','and 3','ld hl,3','ld h,a','mlt hl',
+         'add hl,de','ld hl,(hl)','ret',
+         '_off14:','ld hl,3','add hl,sp','ld de,0','ld e,(hl)','inc hl',
+         'ld a,(hl)','and $3f','ld d,a','ex de,hl','ret')
+    # The expected ID is a constant supplied by the decoder. Its slot
+    # is ((id ^ (id >> 18)) & 63). A cached hit still compares every
+    # byte in RAM. On a cold ID, tail-call the original C matcher.
+    emit('extern _loop_cache','extern _loop_cold','public _loop_diff',
+         '_loop_diff:','push ix','ld ix,0','add ix,sp',
+         'ld a,(ix+14)','rrca','rrca','xor (ix+12)','and 63',
+         'ld hl,46','ld h,a','mlt hl','ld de,_loop_cache','add hl,de',
+         'ld de,(ix+12)','push hl','ld hl,(hl)','or a','sbc hl,de',
+         'pop hl','jr nz,loop_cold','inc hl','inc hl','inc hl',
+         'ld a,(ix+15)','cp (hl)','jr nz,loop_cold',
+         'inc hl','ld a,(ix+9)','cp (hl)','jr nz,loop_cold','or a',
+         'jr z,loop_cold','ld b,a','inc hl','ld de,(ix+6)',
+         'loop_compare:','ld a,(de)','cp (hl)','jr nz,loop_changed',
+         'inc hl','inc de','djnz loop_compare','xor a','pop ix','ret',
+         'loop_changed:','ld a,1','pop ix','ret',
+         'loop_cold:','pop ix','jp _loop_cold')
     # Shift all three history planes as the blend is produced. The
     # accumulated XOR against the oldest plane identifies a dirty row.
     emit('extern _lcd_prev','extern _lcd_older','extern _g_fb',
@@ -125,13 +151,35 @@ def native(emit):
          'exx','pop af','dec b','jr z,history_last','rr c','push af',
          'exx','push de','jp history_row','history_last:','exx',
          'history_done:','ld a,b','pop iy','pop ix','ret')
-    # Fast mix of one horizontal span. Both sources are already bounded
-    # by the guest page end. Output points at a private 12-byte row.
-    emit('public _fast_mix','_fast_mix:','push ix','ld ix,0','add ix,sp','push iy',
-         'ld de,(ix+6)','ld hl,(ix+9)','ld iy,(ix+12)','ld c,(ix+15)','ld b,12',
-         'fmix_lp:','ld a,(de)','xor (hl)','and c','xor (hl)','ld (iy+0),a',
-         'inc de','inc hl','inc iy','djnz fmix_lp',
-         'pop iy','pop ix','ret')
+    # Plan whole grayscale rows without crossing the guest deadline.
+    # RR C rotates the nine-bit carry/mask. Stop before mask FF because
+    # the guest INC BC would then change the loop counter. Only publish
+    # a completed row. The caller supplies the final guest flags.
+    emit('public _gray_plan','_gray_plan:','push ix','ld ix,0','add ix,sp',
+         'ld hl,(ix+9)','ld ix,(ix+6)','ld de,-995',
+         'ld a,192','sub (ix+4)','ld b,a','ld c,(ix+7)','ld a,(ix+5)','rrca',
+         'plan_next:',"ex af,af'",'add hl,de','jr nc,plan_restore',
+         "ex af,af'",'rr c','ld a,c','inc a','jr z,plan_restore',
+         'inc (ix+4)','ld (ix+7),c','ld a,0','adc a,0','ld (ix+5),a','rrca',
+         'djnz plan_next','pop ix','ret',
+         'plan_restore:','ld de,995','add hl,de','pop ix','ret')
+    # Blend a bounded partial span directly into the LCD planes. The
+    # source bank holds X, Y, mask and count. In the destination bank,
+    # B accumulates all differences against the outgoing oldest plane.
+    emit('public _fast_span','_fast_span:','push ix','ld ix,0','add ix,sp','push iy',
+         'ld de,(ix+6)','ld hl,(ix+9)','ld c,(ix+12)','ld b,(ix+18)',
+         'exx','ld de,(ix+15)','ld hl,_g_fb','add hl,de','ld b,0',
+         'ld a,(ix+21)','or a','jr z,span_mono','push hl',
+         'ld hl,_lcd_older','add hl,de','push hl','pop ix',
+         'ld hl,_lcd_prev','add hl,de','push hl','pop iy','pop hl')
+    for gray in [True,False]:
+        label='span_gray' if gray else 'span_mono'
+        emit(label+':','exx','ld a,(de)','xor (hl)','and c','xor (hl)',
+             'inc de','inc hl','exx','ld c,a',
+             'xor (ix+0)' if gray else 'xor (hl)','or b','ld b,a')
+        if gray:
+            emit('ld a,(iy+0)','ld (ix+0),a','ld a,(hl)','ld (iy+0),a','inc ix','inc iy')
+        emit('ld (hl),c','inc hl','exx','dec b','exx','jr nz,'+label,'jp history_done')
     # Carry connects RL C, RLA, ADC and SBC. The host's short operations
     # provide the 16-bit carry. Restore Z80 X/Y from the final result.
     # Native 16-bit restoring division loop (37 CB 11 17 ED 6A ED 52 30 02 19 0D 10 F2)

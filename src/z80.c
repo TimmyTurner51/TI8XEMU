@@ -783,6 +783,7 @@ _Static_assert(sizeof(int) == 3 && offsetof(Z80, pc) == 0 &&
 extern void jit_sample(uint16_t pc,uint16_t sp,int slice);
 extern int fast_dispatch(Z80 *c, int remaining);
 extern uint8_t fast_back(const uint8_t *src, uint8_t *dst, unsigned n);
+extern unsigned gray_plan(Z80 *c,unsigned room);
 extern uint8_t fast_copy(const uint8_t *src, uint8_t *dst, unsigned n);
 extern uint16_t fast_sum(const uint8_t *src, unsigned n, uint16_t sum, uint8_t d);
 
@@ -795,10 +796,13 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
     uint16_t pc = c->pc;
     const uint8_t *code = slot_rd(pc);
     unsigned pcoff = off14(pc);
-    if (!code || room < 84 || pcoff > 0x3FF5u) return false;
+    if (!code || pcoff > 0x3FF5u) return false;
     code += pcoff;
     uint16_t count = get_bc(c);
-    if(model==MCSE && color_loop(c,code,room)){
+    /* The idempotent load/store delay and block copies do not
+     * touch the color controller. Avoid probing its drawing kernels. */
+    if(model==MCSE && !(*code==0x7e && code[1]==0x77) &&
+       !(*code==0xed && (code[1]&0xf7)==0xb0) && color_loop(c,code,room)){
         color_burst=true;
         return true;
     }
@@ -940,14 +944,12 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
            (stack!=other || sp<=y || sp>=y+124) && lcd84_can_stream()){
             uint8_t first=(c->c>>1)|(carry<<7),next=c->c&1;
             alias=false;
-            while(room>=995 && c->a<192){
-                uint8_t mask=(c->c>>1)|(carry<<7);
-                if(mask==255)break;
-                carry=c->c&1;c->c=mask;
-                c->a++;done++;room-=995;
-            }
+            uint8_t row=c->a;
+            room=gray_plan(c,room);
+            done=c->a-row;
             if(done){
-                lcd84_stream(c->a-done,src+x,other+y,first,next,done);
+                carry=c->f;
+                lcd84_stream(row,src+x,other+y,first,next,done);
                 x+=12*done;y+=12*done;
                 if(c->a==192){c->pc+=33u;c->cycles-=5;room=0;}
             }
@@ -1120,6 +1122,12 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
 #endif
 
 void z80_run(Z80 *c, uint32_t target) {
+#if defined(TI84EMU_CE) && JIT
+    /* A partial repeat often leaves only the tail of its inner loop.
+     * Such samples duplicate the native kernel and crowd out real blocks.
+     * Preserve short slices that were scheduled that way from the start. */
+    bool batched=false;
+#endif
     while ((int32_t)(target - c->cycles) > 0) {
         if (g_int_line && c->iff1 && !c->ei_pending) {
             service_irq(c);
@@ -1143,13 +1151,17 @@ void z80_run(Z80 *c, uint32_t target) {
             g_fast_cycles += (unsigned)(n + left);
             if (left >= 0) {
 #if JIT
-                if(g_emu_core==EMU_CORE_FAST)jit_sample(c->pc,c->sp,n);
+                if(g_emu_core==EMU_CORE_FAST)
+                    jit_sample(c->pc,c->sp,batched && n<84?0:n);
 #endif
                 return;
             }
             if (g_int_line && c->iff1) continue; /* EI followed by RET */
             uint32_t before = c->cycles;
-            if (run_repeat(c, (unsigned)-left)) {
+            if (left<=-84 && run_repeat(c, (unsigned)-left)) {
+#if JIT
+                batched=true;
+#endif
                 g_fast_cycles += c->cycles - before;
                 continue;
             }

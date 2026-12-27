@@ -344,7 +344,7 @@ void lcd84_begin_line(uint8_t row) {
     g_last_cmd=32;
 }
 extern uint8_t fast_history(const uint8_t *,const uint8_t *,unsigned,unsigned);
-extern uint8_t fast_mix(const uint8_t *,const uint8_t *,uint8_t *,unsigned);
+extern uint8_t fast_span(const uint8_t *,const uint8_t *,unsigned,unsigned,unsigned,unsigned);
 /* Keep the data latch and dirty bits identical to consecutive port 11h
  * writes. A partial row or a nonstandard cursor uses normal device I/O. */
 #ifdef TI84EMU_CE
@@ -374,19 +374,11 @@ uint8_t lcd84_mix(const uint8_t *x,const uint8_t *y,unsigned mask,unsigned n){
             g_data_writes+=12;
             return g_fb[start+11];
         }
-        uint8_t line[12];
-        if (n==12) fast_mix(x,y,line,mask);
-        else for(unsigned i=0;i<n;i++) line[i]=((x[i]^y[i])&mask)^y[i];
-        if (lcd_gray) {
-            if (memcmp(line,lcd_older+start,n)) mark_row(g_x);
-            memcpy(lcd_older+start,lcd_prev+start,n);
-            memcpy(lcd_prev+start,g_fb+start,n);
-        } else if (memcmp(line,g_fb+start,n)) mark_row(g_x);
-        memcpy(g_fb+start,line,n);
+        if(fast_span(x,y,mask,start,n,lcd_gray))mark_row(g_x);
         g_y+=n;
         if(g_y==12)g_y=0;
         g_data_writes+=n;
-        return line[n-1];
+        return g_fb[start+n-1];
     }
     uint8_t a=0;
     while(n--){
