@@ -1,7 +1,13 @@
 /* Runtime compatibility fingerprints. Each mismatch retains normal dispatch. */
-uint8_t decimal_pattern[6];
+uint8_t decimal_pattern[3];
+/* Find packed BCD chains in the immutable low ROM bank, independent
+ * of ROM version and workspace location. The PC stored here has
+ * already consumed LD DE's opcode. Zero is never a valid entry. */
+uint16_t decimal_pc[3];
+extern void find_decimal(void);
 uint8_t fast_pattern[7];
 static void check_patterns(void) {
+    find_decimal();
     static const struct {
         uint8_t page, len;
         uint16_t off;
@@ -18,9 +24,6 @@ static void check_patterns(void) {
         {0,24,0x1beb,0xf5db457dUL,decimal_pattern+0},
         {0,24,0x1c1f,0x701b022dUL,decimal_pattern+1},
         {0,22,0x1a8e,0x40334d60UL,decimal_pattern+2},
-        {0,54,0x23c4,0x818e02a6UL,decimal_pattern+3},
-        {0,54,0x2414,0x818e02a6UL,decimal_pattern+4},
-        {0,54,0x2597,0x5e361b28UL,decimal_pattern+5},
     };
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0]; i++) {
         const uint8_t *p = g_page_ptr[tab[i].page];

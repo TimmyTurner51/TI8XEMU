@@ -4,7 +4,25 @@
 static unsigned plan_pc,span_pc,fb,prev,older,probe,cache;
 static unsigned native_index,stack_top;
 static unsigned fast_pc,model_pc,counters,latches,link_data,key_row;
-enum { PORT_CASES=20 };
+static unsigned scan_pc,decimal_pc,page_ptr;
+enum { PORT_CASES=20, SCANS=64 };
+/* Assemble a synthetic eight-byte decimal operation at an arbitrary
+ * address. Include an optional counter and conditional loop edge. */
+static void decimal_program(unsigned page,unsigned off,bool sub,int edit){
+    unsigned char code[58]={0x0c,0x11,0x67,0x81};
+    unsigned n=4;
+    for(unsigned j=0;j<4;j++){
+        unsigned char pair[]={0x2a,0x46-2*j,0x81,0x1a,
+            (sub?0x94:0x84)+(j?8:0),0x27,0x12,0x1b,0x1a,
+            sub?0x9d:0x8d,0x27,0x12,0x1b};
+        memcpy(code+n,pair,sizeof pair);
+        n+=sizeof pair;
+    }
+    code[55]=sub?0xd2:0x76;code[56]=off;code[57]=off>>8;
+    if(edit>=0 && edit<58)code[edit]^=edit==2?0x67:1;
+    if(edit==58)code[2]=0x44; /* Overlap with the source. */
+    for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(page+off+j,code[j]);
+}
 enum { PLANS=512*8, SPANS=12*2*2*8, PROBES=42 };
 static void native_word(unsigned at,unsigned value){
     for(unsigned j=0;j<3;j++)mem_poke_byte(at+j,value>>(8*j));
@@ -35,7 +53,7 @@ static void native_case(void){
             if((cpu.registers.A!=0)!=changed)exit(83);
         }else if(i<=PLANS+SPANS+PROBES){
             if((cpu.registers.A!=0)!=changed)exit(84);
-        }else{
+        }else if(i<=PLANS+SPANS+PROBES+PORT_CASES){
             unsigned count=mem_peek_long(counter_at)|(unsigned)mem_peek_byte(counter_at+3)<<24;
             if(count!=expected || mem_peek_byte(g+4)!=read_value ||
                mem_peek_short(g)!=0xd902 || cpu.registers.HL ||
@@ -43,9 +61,15 @@ static void native_case(void){
                 fprintf(stderr,"Port dispatch mismatch at %u, count %u vs %u\n",i-1,count,expected);
                 exit(85);
             }
+        }else if(mem_peek_short(decimal_pc)!=expected ||
+                 mem_peek_short(decimal_pc+2) || mem_peek_short(decimal_pc+4)){
+            fprintf(stderr,"Decimal discovery mismatch at case %u, got %04x expected %04x\n",
+                    i-PLANS-SPANS-PROBES-PORT_CASES-1,mem_peek_short(decimal_pc),expected);
+            exit(86);
         }
     }
-    if(i==PLANS+SPANS+PROBES+PORT_CASES){
+    if(i==PLANS+SPANS+PROBES+PORT_CASES+SCANS){
+        fprintf(stderr,"Decimal scanner checks passed: %u\n",SCANS);
         fprintf(stderr,"Native checks passed: %u plans, %u LCD spans, %u loop probes, %u port cases\n",
                 PLANS,SPANS,PROBES,PORT_CASES);
         exit(0);
@@ -99,7 +123,7 @@ static void native_case(void){
         changed=k<41;
         native_word(sp+3,ram);native_word(sp+6,41);
         native_word(sp+9,id);native_word(sp+12,id>>24);
-    }else{
+    }else if(i<PLANS+SPANS+PROBES+PORT_CASES){
         /* Run exactly IN or OUT. Cover every carry boundary in the
          * 32-bit port counters and check that OUT never counts a read. */
         static const unsigned initial[]={0x12345678,255,65535,0xffffff,0xffffffff};
@@ -120,6 +144,16 @@ static void native_case(void){
         native_word(counter_at,value);mem_poke_byte(counter_at+3,value>>24);
         expected=value+!is_out;
         native_word(sp+3,g);native_word(sp+6,-11);
+    }else{
+        unsigned k=i-PLANS-SPANS-PROBES-PORT_CASES;
+        unsigned off=k==63?16384-58:0x157;
+        for(unsigned j=0;j<16384;j++)mem_poke_byte(ram+j,0);
+        native_word(page_ptr,ram);
+        decimal_program(ram,off,k!=60,k);
+        if(k==61)mem_poke_byte(ram+off+2,6);
+        if(k==62)mem_poke_byte(ram+off+3,0xc1);
+        expected=(k==59 || k==60 || k==63)?off+2:0;
+        entry=scan_pc;
     }
     native_index++;
     cpu.registers.SPL=sp;

@@ -320,7 +320,8 @@ static uint8_t *emit_expr(uint8_t *p,const uint8_t *src,unsigned width){
     }
     return p;
 }
-extern uint8_t *jit_ctl[25],*jit_loads[4],*jit_stores[4],*jit_words[8];
+extern uint8_t *jit_ctl[25];
+extern uint8_t jit_read[];
 /* None of the resolved addresses is a host jump destination. */
 static int control_index(uint8_t op){
     if((op&0xe7)==0x20)return (op>>3)&3;
@@ -410,7 +411,7 @@ static void emit_return(uint8_t *p,uint8_t *edge,uint8_t *miss,
                  (r->prefix==2 && (src[3]&0xc7)==0xc6));
     if(*src==0x3a){
         p=ld_de(p,src[1]|((unsigned)src[2]<<8));
-        p=ecall(p,jit_loads[src[2]>>6]);
+        p=ecall(p,jit_read);
         if(!only_a){*p++=0xdd;*p++=0x77;*p++=4;}
         src+=3;
     }
@@ -829,27 +830,14 @@ body:
         const Part *q=part(s);
         const uint8_t *body=fast_dispatch+q->offset;
         if(q->width==2){*p++=0x3e; *p++=s[1];}
-        if(q->width==5){
-            *p++=0x11;*p++=s[2];*p++=s[3];*p++=0;
-            if(s[2]!=255 || (s[3]&63)!=63){
-                p=ecall(p,jit_words[s[3]>>6]);
-                p=copy(p,body+4,q->bytes-4);
-            }else p=copy(p,body,q->bytes);
-            s+=4;continue;
+        /* Word templates already call the bank-aware read16/write16
+         * helpers. Use them for every mapping, including split words. */
+        if(q->width==5 || q->width==3){
+            const uint8_t *addr=s+(q->width==5?2:1);
+            p=ld_de(p,addr[0]|((uint16_t)addr[1]<<8));
         }
-        if(q->width==3){*p++=0x11; *p++=s[1]; *p++=s[2]; *p++=0;}
-        if(*s==0x3a){
-            p=ecall(p,jit_loads[s[2]>>6]);
-            p=copy(p,body+4,q->bytes-4);
-        }else if(*s==0x32){
-            p=copy(p,body,3);
-            p=ecall(p,jit_stores[s[2]>>6]);
-        }else if((*s==0x22 || *s==0x2a) &&
-                 (s[1]!=255 || (s[2]&63)!=63)){
-            unsigned index=(s[2]>>6)+(*s==0x22?4:0);
-            p=ecall(p,jit_words[index]);
-            p=copy(p,body+4,q->bytes-4);
-        }else p=copy(p,body,q->bytes);
+        p=copy(p,body,q->bytes);
+        if(q->width==5){s+=4;continue;}
         s+=q->width==4?2:q->width;
     }
     uint16_t next=start+span+(tail!=NULL);

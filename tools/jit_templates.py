@@ -109,25 +109,39 @@ def descriptors(emit,meta,entries):
          'or a','sbc hl,de','pop hl','ret nz','ex de,hl',
          'inc hl','inc hl','inc hl','inc hl','inc hl','ld hl,(hl)',
          'dec hl','ex de,hl','ld (hl),de','ret')
-    # Only AE and B6 from the decoder can reach stride_logic.
-    # Recheck data and deadline on every iteration. The stack keeps
-    # the original fetch pointer for an exact single-op fallback.
+    # LD A,C / XOR or OR (HL) / LD (HL),A / ADD HL,DE / DJNZ.
+    # Enter only from a byte-validated RAM translation. Reserve the full
+    # guest time and prove that the entire linear span is in a different
+    # RAM mapping from the code. Keep the pointer, stride, mask, count
+    # and running result in native registers for every iteration.
     emit('public _jit_stride','_jit_stride:','ld (stride_logic),a','push hl',
          'ld hl,(_g_wrbase+6)','ld a,h','or l','jr z,stride_miss',
          'ld de,(_g_wrbase+9)','or a','sbc hl,de','jr z,stride_miss',
-         'stride_next:','lea hl,iy','ld de,41','add hl,de','jr c,stride_miss',
-         'ld de,0','ld d,(ix+10)','ld e,(ix+11)','ld a,d','and $c0','cp $80',
-         'jr nz,stride_miss','ld hl,(_fast_write_bias+6)','add hl,de',
-         'ld a,(ix+7)','stride_logic:','xor (hl)','ld (hl),a','ld (ix+4),a',
-         'push af','pop hl','ld a,l','and $c4','ld (ix+5),a','ld h,d','ld l,e',
-         'ld d,(ix+8)','ld e,(ix+9)','add.sis hl,de','ld (ix+10),h','ld (ix+11),l',
-         'push af','pop de','ld a,e','and $11','ld e,a','ld a,h','and $28',
-         'or e','or (ix+5)','ld (ix+5),a','ld a,(ix+27)','add a,5','ld (ix+27),a',
-         'dec (ix+6)','jr z,stride_exit','ld de,42','add iy,de',
-         'jr nc,stride_next','pop hl','dec.sis bc','jp finished',
+         'ld a,(ix+8)','or a','jr nz,stride_miss',
+         'ld a,(ix+6)','or a','jr z,stride_miss',
+         'ld hl,42','ld h,a','mlt hl','lea de,iy','add hl,de','jr c,stride_miss',
+         'ld de,0','ld d,(ix+10)','ld e,(ix+11)',
+         'ld a,d','and $c0','cp $80','jr nz,stride_miss',
+         'ld hl,0','ld h,(ix+6)','ld l,(ix+9)','mlt hl','add hl,de',
+         'push hl','push de','ld de,$c000',
+         'or a','sbc hl,de','pop de','pop hl','jr c,stride_enter',
          'stride_miss:','pop hl','jp op_79',
-         'stride_exit:','pop hl','ld hl,5','add hl,bc','ld b,h','ld c,l',
-         'ld de,37','add iy,de','jp nc,next_op','jp finished')
+         'stride_enter:','pop af','push bc','push hl',
+         'ld hl,(_fast_write_bias+6)','add hl,de',
+         'ld de,0','ld e,(ix+9)','ld b,(ix+6)','ld c,(ix+7)',
+         'stride_next:','ld a,c','stride_logic:','xor (hl)','ld (hl),a',
+         'djnz stride_advance','jr stride_finish',
+         'stride_advance:','add hl,de','jr stride_next',
+         # The last logic result supplies S/Z/P. Replay just the last
+         # 16-bit addition to obtain H/C and the high byte for X/Y.
+         'stride_finish:','ld (ix+4),a','push af','pop hl','ld a,l','and $c4',
+         'ld (ix+5),a','pop hl','or a','sbc.sis hl,de','add.sis hl,de',
+         'ld (ix+10),h','ld (ix+11),l','push af','pop de','ld a,e','and $11',
+         'ld e,a','ld a,h','and $28','or e','or (ix+5)','ld (ix+5),a',
+         'ld a,(ix+6)','ld (ix+6),b','ld hl,42','ld h,a','mlt hl',
+         'ld e,a','add a,a','add a,a','add a,e','add a,(ix+27)','ld (ix+27),a',
+         'ld de,-5','add hl,de','ex de,hl','add iy,de','pop bc',
+         'ld hl,5','add hl,bc','ld b,h','ld c,l','jp next_op')
     control(emit)
     leaf(emit)
     emit('public _jit_lea','_jit_lea:','lea hl,iy')
@@ -151,21 +165,7 @@ def control(emit):
     for kind,cost in [('jr',12),('jp',10)]:
         emit('jc_'+kind+':','ld b,d','ld c,e',f'jp done_{cost}')
     emit('jc_djnz:', 'dec (ix+6)','jp z,done_8','ld b,d','ld c,e','jp done_13')
-    emit('public _jit_loads','_jit_loads:','dl read_0,read_1,read_2,read_3')
-    emit('public _jit_stores','_jit_stores:','dl '+','.join(f'js_{s}' for s in range(4)))
-    for s in range(4):
-        emit(f'js_{s}:','push af',f'jp fast_store_{s}')
-    emit('public _jit_words','_jit_words:')
-    for mode in ['read','write']:
-        emit('dl '+','.join(f'jw_{mode}_{s}' for s in range(4)))
-    for mode,slow in [('read','word_split'),('write','write_split')]:
-        for s in range(4):
-            emit(f'jw_{mode}_{s}:',f'ld hl,(_fast_{mode}_bias+{s*3})',
-                 'ld a,h','or l','jp z,'+slow,'add hl,de')
-            if mode=='read':
-                emit('ld e,(hl)','inc hl','ld d,(hl)','ret')
-            else:
-                emit('ld a,(ix+11)','ld (hl),a','inc hl','ld a,(ix+10)','ld (hl),a','ret')
+
 
 def leaf(emit):
     # BC contains the return PC. DE must survive every rejection.

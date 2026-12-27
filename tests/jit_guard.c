@@ -33,22 +33,51 @@ static uint64_t check_start,guard_cycles;
 static unsigned timed_checks;
 /* A single sample at any of the five instruction boundaries must be
  * enough to publish either loop. Then edit the logic opcode in place. */
-static unsigned stride_pc,stride_hits;
+static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries;
+
+/* Exercise the same synthetic program through the reference CPU,
+ * fixed dispatcher and JIT. End the slice before, on and after each
+ * possible repeated decimal iteration. Include all eight output bytes
+ * as four adjacent pairs across otherwise identical replays. */
+static void decimal_case(unsigned n){
+    static const unsigned budgets[]={291,292,293,301,302,306,307,597,598,599,903,904,905,1209,1210,1500};
+    unsigned ram=mem_peek_long(rdbase+6),rom=mem_peek_long(rdbase);
+    if(n){
+        unsigned q=ram+0x160+2*((n-1)%4);
+        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
+        fputc(mem_peek_byte(q),out);fputc(mem_peek_byte(q+1),out);
+    }
+    if(n==256){
+        if(fclose(out))exit(96);
+        if(mem_peek_byte(mode)==1){native_case();return;}
+        exit(0);
+    }
+    unsigned t=budgets[(n/4)%16],variant=n/64;
+    decimal_program(rom,0x3620,variant!=0,-1);
+    mem_poke_byte(rom+0x3620+58,0x76);
+    native_word(decimal_pc,0x3622);
+    for(unsigned j=0;j<8;j++){
+        mem_poke_byte(ram+0x140+j,j==7?0x02:0);
+        mem_poke_byte(ram+0x160+j,j==7?variant*3:0);
+    }
+    unsigned char state[52]={0x21,0x36,0xd0,0xff,0x77,0xf1,0x5e,0xfe};
+    state[27]=0xf7;state[30]=1;state[34]=255;
+    state[36]=10000-t;state[37]=(10000-t)>>8;
+    for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
+    checkpoints++;
+}
 
 /* Vary both the physical RAM backing and the word address, including
  * a split at BFFF. Record both bytes after each guest instruction. */
 static void word_case(unsigned n){
     static const unsigned at[]={0x8000,0x81ff,0xbeff,0xbf00,0xbffe,0xbfff};
     static unsigned low,high;
+    if(n>24){decimal_case(n-24);return;}
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         fputc(mem_peek_byte(low),out);fputc(mem_peek_byte(high),out);
     }
-    if(n==24){
-        if(fclose(out))exit(96);
-        if(mem_peek_byte(mode)==1){native_case();return;}
-        exit(0);
-    }
+    if(n==24){decimal_case(0);return;}
     unsigned ram=mem_peek_long(rdbase+9),data=ram+(n&1)*16384;
     unsigned addr=at[n/4];
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
@@ -94,13 +123,18 @@ static void family_case(unsigned n){
     checkpoints++;
 }
 static void stride_case(unsigned n){
-    static unsigned before,cell;
+    static unsigned before,cell,last_cell;
+    static const unsigned start[]={0x8127,0x8ff0,0x8127,0xbd00,0x8127};
+    static const unsigned step[]={1,12,0,255,1},count[]={2,8,4,3,1};
+    /* Last case has time for the final 37 T iteration but fails the
+       conservative 42 T preflight. Both logical variants must fall back. */
+    static const unsigned limit[]={100,340,180,130,41};
     if(n>30){family_case(n-30);return;}
     unsigned i=n/3,k=n%3;
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         fputc(mem_peek_byte(cell),out);
-        fputc(mem_peek_byte(cell+1),out);
+        fputc(mem_peek_byte(last_cell),out);
         if(mem_peek_byte(mode)==1 && stride_hits-before!=(k==2)){
             fprintf(stderr,"Unexpected stride count at record %u, got %u\n",
                     n,stride_hits-before);
@@ -109,6 +143,10 @@ static void stride_case(unsigned n){
     }
     if(i==10){
         fprintf(stderr,"Loop entries %u\n",stride_hits);
+        if(mem_peek_byte(mode)==1 && stride_entries!=8){
+            fprintf(stderr,"Expected 8 native stride runs, got %u\n",stride_entries);
+            exit(92);
+        }
         family_case(0);return;
     }
     unsigned ram=mem_peek_long(rdbase+9),rom=mem_peek_long(rdbase);
@@ -120,17 +158,22 @@ static void stride_case(unsigned n){
     unsigned data=ram+16384;
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
     host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
-    cell=data+0x127;
-    mem_poke_byte(cell,0x79);mem_poke_byte(cell+1,0xfe);
+    unsigned variant=i%5;
+    cell=data+(start[variant]&16383);
+    for(unsigned j=0;j<count[variant];j++){
+        last_cell=cell+j*step[variant];
+        mem_poke_byte(last_cell,j?0xfe:0x79);
+    }
     if(!k){
         unsigned at=pc+i%5;
         mem_poke_byte(rom+0x3440,0xc3);mem_poke_byte(rom+0x3441,at);
         mem_poke_byte(rom+0x3442,at>>8);pc=0x3440;
     }
-    unsigned budget=k?100:10;
+    unsigned budget=k?limit[variant]:10;
     unsigned char state[52]={0};
     state[0]=pc;state[1]=pc>>8;state[2]=0xd0;state[3]=0xff;
-    state[6]=2;state[7]=0x75;state[9]=1;state[10]=0x81;state[11]=0x27;
+    state[6]=count[variant];state[7]=0x75;state[9]=step[variant];
+    state[10]=start[variant]>>8;state[11]=start[variant];
     state[30]=1;state[34]=255;
     state[36]=10000-budget;state[37]=(10000-budget)>>8;
     for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
@@ -329,6 +372,7 @@ void observe_jit(unsigned pc){
             }
         }
         if(pc==stride_pc)stride_hits++;
+        if(pc==stride_entry_pc)stride_entries++;
         if(pc==drop)drops++;
         if(pc>=guards && pc<guards+12*128 && (pc-guards)%128==0)parents++;
         if(pc>=successor && pc<successor+12*136 && (pc-successor)%136==0)children++;
@@ -354,6 +398,9 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_find_decimal"))scan_pc=addr;
+        if(!strcmp(sym,"_decimal_pc"))decimal_pc=addr;
+        if(!strcmp(sym,"_g_page_ptr"))page_ptr=addr;
         if(!strcmp(sym,"_fast_dispatch"))fast_pc=addr;
         if(!strcmp(sym,"_model"))model_pc=addr;
         if(!strcmp(sym,"_g_port_reads"))counters=addr;
@@ -370,6 +417,7 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_g_wrbase"))write_base=addr;
         if(!strcmp(sym,"_fast_write_bias"))write_bias=addr;
         if(!strcmp(sym,"_jit_stride"))stride_pc=addr;
+        if(!strcmp(sym,"stride_enter"))stride_entry_pc=addr;
         if(!strcmp(sym,"_guards"))guards=addr;
         if(!strcmp(sym,"_successor"))successor=addr;
         if(!strcmp(sym,"_jit_drop"))drop=addr;
@@ -384,9 +432,10 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_emu_on_frame"))frame=addr;
     }
     fclose(map);
+    if(!scan_pc || !decimal_pc || !page_ptr)return 4;
     if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;
     if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;
-    if(!stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
+    if(!stride_entry_pc || !stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
        !chain || !read_bias || !dirty || !rdbase)return 4;
     /* The CPU record lives on the CE stack before Start Emulator. */
     for(unsigned i=0xd1a000;i<0xd30000;i++){

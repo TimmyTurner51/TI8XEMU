@@ -79,6 +79,7 @@ def map_address(write):
             emit('ld hl,0','add hl,de','ld a,(hl)','ret')
             continue
         emit('ld hl,0','add hl,de','pop af','ld (hl),a','ret')
+emit('public _jit_read','_jit_read:')
 map_address(False)
 emit('slow_read:', 'push bc','push iy','push ix','push de','call _fast_slow',
      'pop de','pop ix','pop iy','pop bc','ret')
@@ -414,10 +415,11 @@ for op in range(256):
         put(r);flags(keep_code=r!=6);end(11 if r==6 else 4)
     elif op&0xcf==1:
         if op==0x11:
-            from decimal_ops import mantissas
-            emit('ld a,c')
-            for pc,*_ in mantissas:
-                emit(f'cp {(pc+1)&255}',f'jp z,mantissa_{pc}')
+            # PC+1 is zero-extended on the dispatch side. Restrict the
+            # learned entry to direct ROM, excluding address wrap to zero.
+            emit('extern _decimal_pc','ld a,b','cp $40','jr nc,plain_de')
+            for slot in range(3):
+                emit(f'ld a,(_decimal_pc+{slot*2})','cp c',f'jp z,decimal_{slot}')
             emit('plain_de:')
         # Four safe bytes are available, including on the scratch path.
         # Only D/E are saved. The upper byte is never used as an address.
