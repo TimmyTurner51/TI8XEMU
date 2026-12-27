@@ -110,38 +110,51 @@ def descriptors(emit,meta,entries):
          'inc hl','inc hl','inc hl','inc hl','inc hl','ld hl,(hl)',
          'dec hl','ex de,hl','ld (hl),de','ret')
     # LD A,C / XOR or OR (HL) / LD (HL),A / ADD HL,DE / DJNZ.
-    # Enter only from a byte-validated RAM translation. Reserve the full
-    # guest time and prove that the entire linear span is in a different
-    # RAM mapping from the code. Keep the pointer, stride, mask, count
-    # and running result in native registers for every iteration.
-    emit('public _jit_stride','_jit_stride:','ld (stride_logic),a','push hl',
+    # BC points one byte past the guarded RAM entry. Keep the original
+    # fetch pointer too, so a partial last iteration can use op_79.
+    emit('public _jit_stride','_jit_stride:','ld (stride_logic),a','push hl','push bc',
          'ld hl,(_g_wrbase+6)','ld a,h','or l','jr z,stride_miss',
          'ld de,(_g_wrbase+9)','or a','sbc hl,de','jr z,stride_miss',
          'ld a,(ix+8)','or a','jr nz,stride_miss',
          'ld a,(ix+6)','or a','jr z,stride_miss',
-         'ld hl,42','ld h,a','mlt hl','lea de,iy','add hl,de','jr c,stride_miss',
-         'ld de,0','ld d,(ix+10)','ld e,(ix+11)',
-         'ld a,d','and $c0','cp $80','jr nz,stride_miss',
-         'ld hl,0','ld h,(ix+6)','ld l,(ix+9)','mlt hl','add hl,de',
-         'push hl','push de','ld de,$c000',
-         'or a','sbc hl,de','pop de','pop hl','jr c,stride_enter',
-         'stride_miss:','pop hl','jp op_79',
-         'stride_enter:','pop af','push bc','push hl',
-         'ld hl,(_fast_write_bias+6)','add hl,de',
-         'ld de,0','ld e,(ix+9)','ld b,(ix+6)','ld c,(ix+7)',
+         # IY is negative time left. Full loop takes 42*B-5 T. Adding
+         # one less than the cost makes equality a valid admission.
+         'ld hl,42','ld h,a','mlt hl','ld de,-6','add hl,de',
+         'lea de,iy','add hl,de','jr nc,stride_fit',
+         # Only taken branches fit. Count complete 42 T iterations
+         # without changing guest state until the span is also safe.
+         'ld hl,41','add hl,de','jr c,stride_miss',
+         'ld de,42','xor a','stride_count:','inc a','add hl,de','jr nc,stride_count',
+         'stride_fit:','ld c,a','ld de,0','ld d,(ix+10)','ld e,(ix+11)',
+         'bit 7,d','jr z,stride_miss',
+         'ld hl,0','ld h,c','ld l,(ix+9)','mlt hl','add.sis hl,de','jr c,stride_miss',
+         'ld a,h','xor d','and $c0','jr nz,stride_miss',
+         # Slot 2 cannot alias code. In slot 3 only admit destinations
+         # at least two 256-byte pages above the loop, with no wrap.
+         'bit 6,d','jr z,stride_enter','ld a,d','sub b','jr c,stride_miss',
+         'cp 2','jr nc,stride_enter',
+         'stride_miss:','pop bc','pop hl','jp op_79',
+         'stride_enter:','push hl','ld hl,(_fast_write_bias+6)',
+         'bit 6,d','jr z,stride_map','ld hl,(_fast_write_bias+9)',
+         'stride_map:','add hl,de','ld de,0','ld e,(ix+9)',
+         'ld b,c','push bc','ld c,(ix+7)',
          'stride_next:','ld a,c','stride_logic:','xor (hl)','ld (hl),a',
          'djnz stride_advance','jr stride_finish',
          'stride_advance:','add hl,de','jr stride_next',
          # The last logic result supplies S/Z/P. Replay just the last
          # 16-bit addition to obtain H/C and the high byte for X/Y.
          'stride_finish:','ld (ix+4),a','push af','pop hl','ld a,l','and $c4',
-         'ld (ix+5),a','pop hl','or a','sbc.sis hl,de','add.sis hl,de',
+         'ld (ix+5),a','pop bc','pop hl','or a','sbc.sis hl,de','add.sis hl,de',
          'ld (ix+10),h','ld (ix+11),l','push af','pop de','ld a,e','and $11',
          'ld e,a','ld a,h','and $28','or e','or (ix+5)','ld (ix+5),a',
-         'ld a,(ix+6)','ld (ix+6),b','ld hl,42','ld h,a','mlt hl',
+         'ld a,b','ld hl,42','ld h,a','mlt hl',
          'ld e,a','add a,a','add a,a','add a,e','add a,(ix+27)','ld (ix+27),a',
-         'ld de,-5','add hl,de','ex de,hl','add iy,de','pop bc',
-         'ld hl,5','add hl,bc','ld b,h','ld c,l','jp next_op')
+         'ld a,(ix+6)','sub b','ld (ix+6),a','pop bc','jr nz,stride_resume',
+         'pop af','ld de,-5','add hl,de','ex de,hl',
+         'ld hl,5','add hl,bc','ld b,h','ld c,l','add iy,de','jp c,finished','jp next_op',
+         # At exactly zero time resume the loop head next slice.
+         # With spare time continue at LD A,C without probing again.
+         'stride_resume:','ex de,hl','pop hl','add iy,de','jp c,fallback','jp op_79')
     control(emit)
     leaf(emit)
     emit('public _jit_lea','_jit_lea:','lea hl,iy')

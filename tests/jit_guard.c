@@ -33,7 +33,7 @@ static uint64_t check_start,guard_cycles;
 static unsigned timed_checks;
 /* A single sample at any of the five instruction boundaries must be
  * enough to publish either loop. Then edit the logic opcode in place. */
-static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries;
+static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries,stride_next_pc,stride_iterations;
 
 /* Exercise the same synthetic program through the reference CPU,
  * fixed dispatcher and JIT. End the slice before, on and after each
@@ -123,61 +123,75 @@ static void family_case(unsigned n){
     checkpoints++;
 }
 static void stride_case(unsigned n){
-    static unsigned before,cell,last_cell;
-    static const unsigned start[]={0x8127,0x8ff0,0x8127,0xbd00,0x8127};
-    static const unsigned step[]={1,12,0,255,1},count[]={2,8,4,3,1};
-    /* Last case has time for the final 37 T iteration but fails the
-       conservative 42 T preflight. Both logical variants must fall back. */
-    static const unsigned limit[]={100,340,180,130,41};
-    if(n>30){family_case(n-30);return;}
-    unsigned i=n/3,k=n%3;
+    /* Vary the last available T-state, the number of complete taken
+       branches and the RAM mapping. A zero start targets the loop's
+       own logic byte, which must stay on the ordinary write path. */
+    static const struct {
+        unsigned start,step,count,limit,native;
+    } cases[]={
+        {0x8127,1,2,100,2}, {0x8ff0,12,8,340,8}, {0x8127,0,4,180,4},
+        {0xbd00,255,3,130,3}, {0x8127,1,1,41,1}, {0x8127,1,1,36,0},
+        {0x8127,1,1,37,1}, {0x8127,12,4,41,0}, {0x8127,12,4,42,1},
+        {0x8127,12,4,43,1}, {0x8127,12,4,83,1}, {0x8127,12,4,84,2},
+        {0x8127,12,4,85,2}, {0x8127,12,4,162,3}, {0x8127,12,4,163,4},
+        {0xdff8,12,8,126,3}, {0xdff8,12,8,127,3}, {0xdff8,12,8,331,8},
+        {0xffeb,12,2,79,0}, {0,0,1,37,0}, {0xbff0,12,2,79,0},
+        {0x8127,1,255,9660,230}
+    };
+    enum { N=sizeof cases/sizeof cases[0], TOTAL=6*N };
+    static unsigned before,iter_before,cell,last_cell;
+    if(n>TOTAL){family_case(n-TOTAL);return;}
+    unsigned i=n/3,k=n%3,variant=i%N;
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         fputc(mem_peek_byte(cell),out);
         fputc(mem_peek_byte(last_cell),out);
-        if(mem_peek_byte(mode)==1 && stride_hits-before!=(k==2)){
-            fprintf(stderr,"Unexpected stride count at record %u, got %u\n",
-                    n,stride_hits-before);
+        unsigned expect=k==2?cases[variant].native:0;
+        /* A rejected span retries at each taken DJNZ until the slice
+           ends. Both crossing cases run exactly two scalar iterations. */
+        unsigned probes=k==2;
+        if(probes && !expect)probes+=(cases[variant].limit-1)/42;
+        if(mem_peek_byte(mode)==1 &&
+           (stride_hits-before!=probes || stride_iterations-iter_before!=expect)){
+            fprintf(stderr,"Stride record %u got %u probes and %u iterations, expected %u and %u\n",
+                    n,stride_hits-before,stride_iterations-iter_before,probes,expect);
             exit(92);
         }
     }
-    if(i==10){
-        fprintf(stderr,"Loop entries %u\n",stride_hits);
-        if(mem_peek_byte(mode)==1 && stride_entries!=8){
-            fprintf(stderr,"Expected 8 native stride runs, got %u\n",stride_entries);
-            exit(92);
-        }
+    if(n==TOTAL){
+        fprintf(stderr,"Loop entries %u native %u iterations %u\n",stride_hits,stride_entries,stride_iterations);
         family_case(0);return;
     }
     unsigned ram=mem_peek_long(rdbase+9),rom=mem_peek_long(rdbase);
-    unsigned pc=0xd100+i*48;
-    unsigned logic=((i>=5)^(k==2))?0xb6:0xae;
+    unsigned pc=0xd100+i*32;
+    unsigned logic=((i>=N)^(k==2))?0xb6:0xae;
     unsigned char code[]={0x79,logic,0x77,0x19,0x10,0xfa,0x76};
-    for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(ram+(pc&16383)+j,code[j]);
-    /* Keep the destination in a different RAM bank from the code. */
     unsigned data=ram+16384;
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
     host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
-    unsigned variant=i%5;
-    cell=data+(start[variant]&16383);
-    for(unsigned j=0;j<count[variant];j++){
-        last_cell=cell+j*step[variant];
+    unsigned start=cases[variant].start?cases[variant].start:pc+1;
+    unsigned step=cases[variant].step,count=cases[variant].count;
+    for(unsigned j=0;j<count;j++){
+        unsigned addr=start+j*step;
+        last_cell=(addr>=0xc000?ram:data)+(addr&16383);
+        if(!j)cell=last_cell;
         mem_poke_byte(last_cell,j?0xfe:0x79);
     }
+    for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(ram+(pc&16383)+j,code[j]);
     if(!k){
         unsigned at=pc+i%5;
         mem_poke_byte(rom+0x3440,0xc3);mem_poke_byte(rom+0x3441,at);
         mem_poke_byte(rom+0x3442,at>>8);pc=0x3440;
     }
-    unsigned budget=k?limit[variant]:10;
+    unsigned budget=k?cases[variant].limit:10;
     unsigned char state[52]={0};
     state[0]=pc;state[1]=pc>>8;state[2]=0xd0;state[3]=0xff;
-    state[6]=count[variant];state[7]=0x75;state[9]=step[variant];
-    state[10]=start[variant]>>8;state[11]=start[variant];
-    state[30]=1;state[34]=255;
+    state[6]=count;state[7]=0x75;state[9]=step;
+    state[10]=start>>8;state[11]=start;
+    state[27]=0xfe;state[30]=1;state[34]=255;
     state[36]=10000-budget;state[37]=(10000-budget)>>8;
     for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
-    before=stride_hits;
+    before=stride_hits;iter_before=stride_iterations;
     checkpoints++;
 }
 static void ram_case(void){
@@ -373,6 +387,7 @@ void observe_jit(unsigned pc){
         }
         if(pc==stride_pc)stride_hits++;
         if(pc==stride_entry_pc)stride_entries++;
+        if(pc==stride_next_pc)stride_iterations++;
         if(pc==drop)drops++;
         if(pc>=guards && pc<guards+12*128 && (pc-guards)%128==0)parents++;
         if(pc>=successor && pc<successor+12*136 && (pc-successor)%136==0)children++;
@@ -418,6 +433,7 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_fast_write_bias"))write_bias=addr;
         if(!strcmp(sym,"_jit_stride"))stride_pc=addr;
         if(!strcmp(sym,"stride_enter"))stride_entry_pc=addr;
+        if(!strcmp(sym,"stride_next"))stride_next_pc=addr;
         if(!strcmp(sym,"_guards"))guards=addr;
         if(!strcmp(sym,"_successor"))successor=addr;
         if(!strcmp(sym,"_jit_drop"))drop=addr;
@@ -435,7 +451,7 @@ int main(int argc,char **argv){
     if(!scan_pc || !decimal_pc || !page_ptr)return 4;
     if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;
     if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;
-    if(!stride_entry_pc || !stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
+    if(!stride_next_pc || !stride_entry_pc || !stride_pc || !write_base || !write_bias || !guards || !successor || !drop || !frame || !mode || !sync || !checks_pc || !pops_pc ||
        !chain || !read_bias || !dirty || !rdbase)return 4;
     /* The CPU record lives on the CE stack before Start Emulator. */
     for(unsigned i=0xd1a000;i<0xd30000;i++){
