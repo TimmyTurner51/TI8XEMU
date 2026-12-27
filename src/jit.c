@@ -164,19 +164,44 @@ static void detach(unsigned slot){
     recent[slot]=0;
 }
 #if CHAIN && RAMJIT
-/* The RAM guard is checked on every execution. Mismatches take the
- * permanent handler immediately. Retire dirty slots together at the next
- * sampling boundary where no translated code can be in flight. */
+/* Validate RAM directly on entry, including writes through aliases,
+ * block copies, the stack and devices. ADL loads and SBC compare all 24
+ * bits. An overlapping final load covers a partial group without reading
+ * past the block. One- and two-byte children use exact byte comparisons.
+ * Parent mapping and child budget checks both enter with carry clear.
+ * Equal SBC results leave it clear for the next group. At most six
+ * 12-byte comparisons are needed before the local miss exit at 96. */
+static __attribute__((noinline,minsize)) uint8_t *check_code(uint8_t *p,const uint8_t *src,
+                                                    unsigned size,uint8_t *miss){
+    if(size<3){
+        for(unsigned j=0;j<size;j++){
+            p=branch(p,0x3a,src+j);
+            *p++=0xfe;*p++=src[j];
+            p=branch(p,0xc2,miss);
+        }
+    }else{
+        for(unsigned i=0;i<size;i+=3){
+            const uint8_t *at=src+(i+3>size?size-3:i);
+            p=branch(p,0x2a,at);
+            *p++=0x11;p=copy(p,at,3);
+            *p++=0xed;*p++=0x52;
+            *p++=0x20;*p=(uint8_t)(miss-p-1);p++;
+        }
+    }
+    return p;
+}
+/* Dispatch already checked the initial opcode and physical fetch pointer.
+ * A miss restores HL for the original handler before any guest changes. */
 static void ram_check(unsigned slot,const uint8_t *src,unsigned size,
                       uint8_t *next,uint8_t *old){
-    uint8_t *p=guards[slot];
+    uint8_t *p=guards[slot],*miss=p+96;
     *p++=0xe5;
-    uint8_t *miss=p+(size-1)*6+5;
-    for(unsigned j=1;j<size;j++){
-        *p++=0x23;*p++=0x7e;*p++=0xfe;*p++=src[j];
-        *p++=0x20;*p=(uint8_t)(miss-p-1);p++;
-    }
-    *p++=0xe1;p=jp(p,next);
+    /* For three bytes, including the opcode lets one ADL check
+     * replace two individual byte comparisons. */
+    unsigned skip=size!=3;
+    p=check_code(p,src+skip,size-skip,miss);
+    *p++=0xe1;jp(p,next);
+    p=miss;
     *p++=0xaf;p=branch(p,0x32,&jit_length[slot]);
     *p++=0x3c;p=branch(p,0x32,&dirty);
     p=branch(p,0x21,&jit_ops[*src]);
@@ -184,8 +209,11 @@ static void ram_check(unsigned slot,const uint8_t *src,unsigned size,
     p=ecall(p,jit_drop);
     *p++=0xe1;jp(p,old+1);
 }
-/* No later instruction may run after a write without revalidating.
- * Include stack stores and read-modify-write operations on (HL). */
+static bool stride_loop(const uint8_t *s){
+    return s[0]==0x79 && (s[1]==0xae || s[1]==0xb6) &&
+           s[2]==0x77 && s[3]==0x19 && s[4]==0x10 && s[5]==0xfa;
+}
+/* Include stack stores and read-modify-write operations on (HL). */
 static bool writes(uint8_t v){
     return v==2 || v==0x12 || v==0x22 || v==0x32 ||
            v==0x34 || v==0x35 || v==0x36 ||
@@ -551,12 +579,8 @@ decode:;
             unsigned count=span+(ctl<0?0:ctl<4 || ctl==23?2:3);
             uint8_t *q=successor[slot];
             p=jp(p,q);
-            q=branch(q,0x21,src);
-            for(unsigned j=0;j<count;j++){
-                *q++=0x7e;*q++=0xfe;*q++=src[j];
-                q=branch(q,0xc2,jit_next);
-                *q++=0x23;
-            }
+            jp(q+96,jit_next);
+            q=check_code(q,src,count,q+96);
             jp(q,p);
         }
 #endif
@@ -636,8 +660,7 @@ allocate:
     }
 #if CHAIN && RAMJIT
     if(ram){
-        if(op==0x79 && start>=0xc000 && (src[1]==0xae || src[1]==0xb6) &&
-           src[2]==0x77 && src[3]==0x19 && src[4]==0x10 && src[5]==0xfa){
+        if(start>=0xc000 && stride_loop(src)){
             p=jp(p,guards[slot]);
             ram_check(slot,src,6,p,old);
             *p++=0x3e;*p++=src[1];
@@ -1000,6 +1023,20 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
         if(back<=0 || back>11 || off<32u+back)return;
         src-=back;pc-=back;i=*src;
     }
+#if CHAIN && RAMJIT
+    /* A bounded read-modify-write loop has its own alias and deadline
+     * checks. Recognize any sampled instruction inside the loop.
+     * The common back-edge logic above already handles DJNZ. */
+    if(page==3 && (i==0x79 || i==0xae || i==0xb6 || i==0x77 || i==0x19)){
+        unsigned back=i==0x79?0:i==0x77?2:i==0x19?3:1;
+        const uint8_t *head=src-back;
+        if(stride_loop(head)){
+            unsigned h=bucket(pc-back);
+            if(!owner[h] || seen[h]!=head)link_block(pc-back,head,0);
+            return;
+        }
+    }
+#endif
     if(!page && (i&0xc7)==3 && i<0x30 && src[1]==i){
         scan_leaf(g_rdbase[0],pc);return;
     }

@@ -1,4 +1,4 @@
-"""Run the return-cache regression against a local CEmu launch image.
+"""Run the return-cache and writable RAM regressions against a local CEmu launch image.
 
 Usage: python3 tests/run_jit.py CORE SE_IMAGE SYMBOL_MAP
 
@@ -33,7 +33,7 @@ def run(core, image, symbols, tmp):
         state = tmp / f"state{mode}.bin"
         subprocess.run([runner, image, symbols, str(mode), state], check=True)
         data = state.read_bytes()
-        if len(data) != 1008 * 50:
+        if len(data) != 1408 * 50:
             raise ValueError(f"mode {mode} returned {len(data)} bytes")
         if reference is None:
             reference = data
@@ -41,7 +41,7 @@ def run(core, image, symbols, tmp):
             offset = next(i for i, pair in enumerate(zip(reference, data))
                           if pair[0] != pair[1])
             raise ValueError(f"mode {mode}, case {offset // 50}, byte {offset % 50}")
-    print("1,008 CPU and stack records matched across interpreter, JIT and fixed.")
+    print("1,408 CPU and memory records matched across interpreter, JIT and fixed.")
 
 
 if __name__ == "__main__":
