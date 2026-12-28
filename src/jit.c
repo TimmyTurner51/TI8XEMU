@@ -68,13 +68,15 @@ uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
 unsigned jit_leaf_cost;
 int jit_leaf_delta;
 static uint16_t last_leaf;
-static void scan_leaf(const uint8_t *page,uint16_t pc){
+static void scan_leaf(const uint8_t *page,uint16_t pc,bool exact){
     const uint8_t op=page[pc];
     unsigned start=pc,end=pc;
-    while(pc-start<16 && page[start-1]==op)start--;
+    /* A CALL can target a suffix of a longer INC/DEC ladder. Keep
+     * that entry point when it is known rather than rounding it down. */
+    if(!exact)while(pc-start<16 && page[start-1]==op)start--;
     while(end-start<16 && page[end]==op)end++;
     if(end-start<3 || page[end]!=0xc9)return;
-    if(last_leaf!=start){last_leaf=start;return;}
+    if(!exact && last_leaf!=start){last_leaf=start;return;}
     const int count=end-start;
     jit_leaf_hi=start>>8;
     jit_leaf_kind=(op>>4)+1;
@@ -957,6 +959,8 @@ static void learn_return(uint16_t pc){
     uint16_t start=call[1]|((uint16_t)call[2]<<8);
     if(start<32 || start>16384-48)return;
     const uint8_t *src=g_rdbase[0]+start;
+    if((*src&0xc7)==3 && *src<0x30 && src[1]==*src)
+        scan_leaf(g_rdbase[0],start,true);
     unsigned h=bucket(start);
     if((owner[h] && seen[h]==src) || !jit_parts[*src].width ||
        (*src!=0x3a && resident_kind[*src]==RJ_STOP))return;
@@ -1030,7 +1034,7 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
     }
 #endif
     if(!page && (i&0xc7)==3 && i<0x30 && src[1]==i){
-        scan_leaf(g_rdbase[0],pc);return;
+        scan_leaf(g_rdbase[0],pc,false);return;
     }
     if(i==0xcd){learn_bit(g_rdbase[0],src[1]|((uint16_t)src[2]<<8));return;}
     if(!page && (i&0xdf)==0xdd && src[1]==0xcb){learn_bit(g_rdbase[0],pc);return;}

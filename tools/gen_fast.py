@@ -491,7 +491,13 @@ for op in range(256):
         if op==0x2a:save(2)
         end(16)
     elif op&0xcf==9:
-        if op==0x29:emit('inc hl','ld a,(hl)','dec hl','cp $87','jp z,mul_try','cp $17','jp z,divide_try','mul_plain:')
+        if op==0x29:
+            # Only the last ADD supplies H, X, Y and carry. SZPV
+            # survive all three. Never copy the guard into a JIT span.
+            emit('inc hl','ld a,(hl)','dec hl','cp $87','jp z,mul_try',
+                 'cp $17','jp z,divide_try','cp $19','jr nz,mul_plain',
+                 'inc hl','inc hl','ld a,(hl)','cp $29','jr nz,mul_plain',
+                 'lea hl,iy','ld de,32','add hl,de','jp nc,scale_add','mul_plain:')
         load(2,'hl',short=True)
         if p==2:
             emit('add.sis hl,hl')
@@ -1016,8 +1022,20 @@ table=['entry_'+name for name in table]
 from jit_templates import descriptors
 descriptors(emit,jit_meta,table)
 emit('public _jit_ops','_jit_ops:','ops:')
-for i in range(0,256,8):
-    emit('dl '+','.join(table[i:i+8]))
+# Store signed differences modulo 2^24. Consecutive handlers have
+# recurring sizes, so ZX0 can compress the table without another
+# runtime buffer. Keep the first pointer absolute and the hot lookup
+# unchanged. The 256 base template offsets likewise use 16-bit deltas.
+emit('dl '+table[0])
+for current,previous in zip(table[1:],table):
+    emit(f'dl ({current}-{previous}) and $FFFFFF')
+emit('public _fast_init','_fast_init:', 'push ix','ld ix,ops',
+     'ld hl,(ix+0)','ld b,255','init_ops:', 'lea ix,ix+3',
+     'ld de,(ix+0)','add hl,de','ld (ix+0),hl','djnz init_ops',
+     'ld ix,_jit_parts','ld hl,0','init_parts:','ld a,(ix+3)',
+     'or a','jr z,init_skip','ld de,(ix+0)','add hl,de',
+     'ld (ix+0),l','ld (ix+1),h','init_skip:','lea ix,ix+4',
+     'djnz init_parts','pop ix','ret')
 # Preserve the pending R delta separately from the stored R. Fixed
 # kernels and the linker still add their deltas to the stored byte.
 # Apply after extracting relocatable spans, retaining their byte sizes.

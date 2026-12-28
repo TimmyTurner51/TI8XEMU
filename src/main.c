@@ -1021,11 +1021,15 @@ static void flush_log_if_enabled(void) {
 #endif /* EMU_RC_LOG */
 }
 
+/* Expand the native opcode tables once, before any model or JIT setup. */
+extern void fast_init(void);
+
 int main(void) {
     Emu emu;
 
     /* Force full CPU speed (backup build uses this; harmless at 48 MHz). */
     boot_Set48MHzMode();
+    fast_init();
 
     /* Resolve the archived ROM before initializing graphx. */
     mem_rom_exec_hold(true);

@@ -71,11 +71,13 @@ static void decimal_case(unsigned n){
  * Compare four bytes of stack residue and four destination bytes,
  * including a sentinel. Change the tail in place between cases. */
 static unsigned chain_add_pc,chain_pop_pc,copy_exit_pc,ldir_pc,chain_pops,chain_copies;
-static unsigned push_try_pc,io_send_pc,next_op_pc,push_io;
+static unsigned push_try_pc,io_send_pc,next_op_pc,push_io,out_iter_pc,out_iterations;
+static unsigned scale_pc,quotient_pc,scaled,divided,leaf_done_pc,leaf_hits;
 static bool stack_testing,after_setup,after_add,after_push;
 static void stack_case(unsigned n){
     static const unsigned limits[]={
-        16,20,21,22,27,28,31,32,37,38,41,42,43,48,49,58,103,113,193,194,195,214,215,251,252,253,270,330
+        16,20,21,22,27,28,31,32,37,38,41,42,43,48,49,58,103,113,193,194,195,214,215,251,252,253,270,330,
+        65,66,70,71,72,136,137,141,142,143,212,213,33,34,746,747,748,749,800,999
     };
     static const unsigned char program[][32]={
         {0xe5,0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0x11,2,0,0x19,1,3,0,0xeb,0xe1,0xed,0xb0,0x76},
@@ -90,7 +92,24 @@ static void stack_case(unsigned n){
         {0xf5,0x11,0xff,0x12,0x19,0xf1,0x76},
         /* The push replaces the next operand or the opcode itself. */
         {0xf5,0x11,0x99,0x30,0xed,0xa3,0x19,0xf1,0x76},
-        {0xf5,0x11,0x99,0x30,0xed,0xa3,0x19,0xf1,0x76}
+        {0xf5,0x11,0x99,0x30,0xed,0xa3,0x19,0xf1,0x76},
+        /* AF is saved across stride arithmetic. Exercise the taken and
+         * final branch, descending reads, and edited ADD and back edge. */
+        {0xf5,0x11,11,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,0xfe,0xff,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,11,0,0xed,0xa3,0x09,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,11,0,0xed,0xa3,0x19,0xf1,0x10,0,0x76},
+        {0x29,0x19,0x29,0x76},
+        {0x29,0x17,0xb9,0x38,2,0x91,0x2c,0x10,0xf7,0x76},
+        {0x29,0x17,0xb9,0x38,2,0x91,0x2c,0x10,0xf7,0x76},
+        {0x29,0x17,0xb9,0x38,2,0x91,0x2c,0x10,0,0x76},
+        {0xcd,0x72,0x36,0x76},
+        /* Odd and zero B wrap. Cross FFFF on the source increment,
+         * and require a fallback when PUSH wraps SP onto FFFE. */
+        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76}
     };
     enum { WINDOWS=sizeof limits/sizeof limits[0], TOTAL=sizeof program/sizeof program[0]*WINDOWS*4 };
     if(n>TOTAL){decimal_case(n-TOTAL);return;}
@@ -98,14 +117,21 @@ static void stack_case(unsigned n){
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         unsigned pair=(n-1)%4;
-        unsigned base=(n-1)/(4*WINDOWS)>=9?0x1c00:0x3fcc;
+        unsigned prior=(n-1)/(4*WINDOWS);
+        unsigned base=prior==9 || prior==10?0x1c00:prior==23?0x3ffc:0x3fcc;
         unsigned addr=pair<2?ram+base+2*pair:data+0x260+2*(pair-2);
+        if(((prior>=11 && prior<16) || prior>=21) && pair>=2)addr=fb+2*(pair-2);
         fputc(mem_peek_byte(addr),out);fputc(mem_peek_byte(addr+1),out);
     }
     stack_testing=n<TOTAL;after_setup=after_add=after_push=false;
     if(n==TOTAL){
         fprintf(stderr,"Stack chains POP %u copy %u OUTI %u\n",chain_pops,chain_copies,push_io);
-        if(mem_peek_byte(mode) && (!chain_pops || !chain_copies || !push_io))exit(97);
+        fprintf(stderr,"Native output iterations %u\n",out_iterations);
+        fprintf(stderr,"Scale and divide hits %u %u\n",scaled,divided);
+        fprintf(stderr,"Pointer leaf completions %u\n",leaf_hits);
+        if(mem_peek_byte(mode)==1 && !leaf_hits)exit(95);
+        if(mem_peek_byte(mode) && (!scaled || !divided))exit(96);
+        if(mem_peek_byte(mode) && (!chain_pops || !chain_copies || !push_io || !out_iterations))exit(97);
         decimal_case(0);return;
     }
     unsigned kind=n/(4*WINDOWS),budget=limits[(n/4)%WINDOWS];
@@ -120,7 +146,38 @@ static void stack_case(unsigned n){
     static const unsigned words[]={0x825b,3,3,2,0x102,0xff};
     for(unsigned j=0;j<6;j++)native_word(data+0x500+j*2,words[j]);
     unsigned char state[52]={0,0xdc,0xd0,0xff,0x23,0x95,0x02,0x18,0x12,0xff,0x83,0x70};
-    if(kind>=9){
+    if(kind==20){
+        /* The callee begins two instructions into an eight-DEC ladder.
+         * Test the actual CALL target, the return word and short slices. */
+        unsigned rom=mem_peek_long(rdbase);
+        for(unsigned j=0;j<8;j++)mem_poke_byte(rom+0x3670+j,0x2b);
+        mem_poke_byte(rom+0x3678,0xc9);
+        for(unsigned j=0;j<4;j++)mem_poke_byte(rom+0x36b0+j,program[kind][j]);
+        state[0]=0xb0;state[1]=0x36;
+        state[10]=0;state[11]=n&7;
+    }else if(kind>=16 && kind<=19){
+        state[4]=n*17;state[5]=n*7;
+        state[6]=kind==17?16:1+n%16;
+        state[7]=kind==17?0:n*53;
+        state[8]=n>>3;state[9]=n*11;
+        state[10]=n*13;state[11]=n*19;
+    }else if(kind>=11){
+        state[6]=kind==12?4:kind==13?2:8;
+        if(kind>=21){
+            state[6]=kind==21?0:1;
+            if(kind==23)state[2]=state[3]=0;
+            state[10]=state[11]=0xff;
+            for(unsigned j=0;j<4;j++)mem_poke_byte(ram+0x3ffc+j,0x55+j);
+        }
+        state[7]=17;
+        mem_poke_byte(lword,1);mem_poke_byte(lgray,kind&1);mem_poke_byte(lenable,1);
+        mem_poke_byte(lcursor,3);mem_poke_byte(lx,0);mem_poke_byte(ly,0);
+        for(unsigned j=0;j<4;j++){
+            mem_poke_byte(fb+j,0);
+            mem_poke_byte(data+0x370+j*12,0x91+j);
+            mem_poke_byte(data+0x36f-j,0x21+j);
+        }
+    }else if(kind>=9){
         state[2]=3;state[3]=0xdc;
         state[5]=kind==9?0x11:0x76;
     }
@@ -450,6 +507,10 @@ void observe_jit(unsigned pc){
         }
         if(stack_testing){
             if(pc==next_op_pc)after_setup=after_add=after_push=false;
+            if(pc==leaf_done_pc)leaf_hits++;
+            if(pc==scale_pc)scaled++;
+            if(pc==quotient_pc)divided++;
+            if(pc==out_iter_pc)out_iterations++;
             if(pc==push_try_pc)after_push=true;
             if(pc==io_send_pc && after_push)push_io++;
             if(pc==chain_add_pc)after_add=true;
@@ -485,6 +546,10 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"leaf_done"))leaf_done_pc=addr;
+        if(!strcmp(sym,"scale_add"))scale_pc=addr;
+        if(!strcmp(sym,"quotient_loop"))quotient_pc=addr;
+        if(!strcmp(sym,"out_iter"))out_iter_pc=addr;
         if(!strcmp(sym,"_g_x"))lx=addr;
         if(!strcmp(sym,"_g_y"))ly=addr;
         if(!strcmp(sym,"_g_dirty"))ldirty=addr;

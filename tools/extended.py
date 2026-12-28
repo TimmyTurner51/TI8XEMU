@@ -185,7 +185,8 @@ def extras(emit, end, load, save, flags):
          'push_de_try:','inc hl','ld de,(hl)')
     save(1)
     emit('inc bc','inc bc','inc (ix+27)','ld de,10','add iy,de','jp c,finished',
-         'inc hl','inc hl','ld a,(hl)','cp $ED','jp nz,next_op','inc bc','jp do_ed')
+         'inc hl','inc hl','ld a,(hl)','cp $ED','jp nz,next_op',
+         'ld a,(ix+7)','cp $11','jp z,stride_out','push_ed:','inc bc','jp do_ed')
 
     emit('do_ed:', 'call fetch','cp $5B','jp z,ed_91','cp $B0','jp z,short_ldir',
          'cp $A0','jp z,ed_160','cp $52','jp z,ed_82','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $4D','jr nz,ed_other',

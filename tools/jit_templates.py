@@ -41,11 +41,13 @@ def mark(asm,op,t,metadata):
 
 def descriptors(emit,meta,entries):
     emit('public _jit_parts','_jit_parts:')
+    previous='_fast_dispatch'
     for op in range(256):
         if op in meta:
             size,t=meta[op]
             assert 0<size<8 and 0<t<32
-            emit(f'dw part_{op}-_fast_dispatch',f'db part_end_{op}-part_{op},{size+8*t}')
+            emit(f'dw (part_{op}-{previous}) and $FFFF',f'db part_end_{op}-part_{op},{size+8*t}')
+            previous=f'part_{op}'
         else: emit('dw 0,0')
     for i in range(2):
         emit(f'dw jit_sbc_{i}-_fast_dispatch',f'db jit_sbc_end_{i}-jit_sbc_{i},{4+8*15}')

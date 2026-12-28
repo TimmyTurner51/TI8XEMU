@@ -4,7 +4,15 @@ Reject partial instructions, mappings and short time slices before committing.
 """
 
 def emit_blocks(emit,load,save,flags):
+    stride_output(emit,load,save)
     divide(emit,load,save,flags)
+    emit('scale_add:','inc.sis bc','inc.sis bc')
+    load(2,'hl',short=True)
+    load(1,short=True)
+    emit('add.sis hl,hl','add.sis hl,de','add.sis hl,hl')
+    save(2,'hl')
+    emit('call add16_flags','exx','inc d','inc d','inc d',
+         'ld c,33','add iy,bc','exx','jp nc,next_op','jp finished')
     # RRA / RR E / DJNZ. A shift through the carry bit. The final RR
     # supplies all the flags, including the two undocumented result bits.
     emit('rr_pair:', 'ld a,b','sub $C1','cp $3E','jp nc,rr_single',
@@ -142,7 +150,9 @@ def divide(emit,load,save,flags):
          'push hl','ld hl,_fast_read_bias','add hl,de','add hl,de','add hl,de',
          'ld hl,(hl)','add hl,bc','dec hl','pop de','or a','sbc hl,de',
          'jp nz,mul_plain','ex de,hl','inc hl')
-    for v in (0x38,3,0xbb,0x38,2,0x93,0x2c,0x10,0xf5):
+    emit('inc hl','ld a,(hl)','cp $B9','jp z,divide_short',
+         'cp $38','jp nz,mul_plain')
+    for v in (3,0xbb,0x38,2,0x93,0x2c,0x10,0xf5):
         emit('inc hl','ld a,(hl)',f'cp {v}','jp nz,mul_plain')
     emit('ld a,(ix+6)','dec a','cp 16','jp nc,mul_plain',
          'lea hl,iy','ld de,859','add hl,de','jp c,mul_plain',
@@ -170,3 +180,63 @@ def divide(emit,load,save,flags):
          'inc c','inc c','div_short:', 'ld a,c','add a,6','ld (ix+27),a',
          'ld hl,0','ld l,d','ex de,hl','add iy,de','pop bc','ld hl,10',
          'add hl,bc','ld c,l','ld b,h','jp next_op')
+    # ADD HL,HL / RLA / CP C / JR C,+2 / SUB C / INC L / DJNZ -9.
+    # This version always compares after RLA, even on carry out.
+    emit('divide_short:')
+    for v in (0x38,2,0x91,0x2c,0x10,0xf7):
+        emit('inc hl','ld a,(hl)',f'cp {v}','jp nz,mul_plain')
+    emit('ld a,(ix+6)','dec a','cp 16','jp nc,mul_plain',
+         'lea hl,iy','ld de,747','add hl,de','jp c,mul_plain',
+         'push bc','ld b,(ix+6)','ld c,(ix+27)','ld e,(ix+7)')
+    load(2,'hl',short=True)
+    emit('ld a,(ix+4)','quotient_loop:','add.sis hl,hl','rla','cp e',
+         'jr c,quotient_less','sub e','inc l','djnz quotient_sub_next',
+         'ld e,l','ld d,42','jr quotient_done',
+         'quotient_less:','djnz quotient_less_next','ld d,39','jr quotient_done',
+         'quotient_sub_next:','inc c','inc c','push de','ld de,47','jr quotient_next',
+         'quotient_less_next:','push de','ld de,44',
+         'quotient_next:','add iy,de','pop de',*(['inc c']*5),'jr quotient_loop',
+         'quotient_done:','ld (ix+4),a')
+    save(2,'hl')
+    flags('e')
+    emit('ld (ix+6),b','ld a,d','cp 42','jr nz,quotient_exit','inc c','inc c',
+         'quotient_exit:','ld a,c','add a,5','ld (ix+27),a',
+         'ld hl,0','ld l,d','ex de,hl','add iy,de','pop bc','ld hl,8',
+         'add hl,bc','ld c,l','ld b,h','jp next_op')
+
+
+def stride_output(emit,load,save):
+    # PUSH AF / LD DE,nn have retired. BC and HL point at ED. Match
+    # OUTI / ADD HL,DE / POP AF / DJNZ back to PUSH in the live page.
+    # Keep the already written AF word on the stack for every iteration.
+    # The port never changes mapping and there are no other RAM stores.
+    emit('out_reject:', 'pop hl','jp push_ed',
+         'stride_out:', 'ld a,b','sub $C1','cp $2E','jp nc,push_ed',
+         'ld a,(ix+3)','cp $F0','jp c,push_ed',
+         'ld a,(ix+2)','cp $FE','jp nc,push_ed',
+         'push hl','ld hl,(_fast_write_bias+9)','ld de,(_fast_read_bias+9)',
+         'or a','sbc hl,de','jr nz,out_reject','pop hl','push hl',
+         'ld de,(hl)','ld hl,$19A3ED','or a','sbc hl,de','jr nz,out_reject',
+         'pop hl','push hl','inc hl','inc hl','inc hl','ld de,(hl)',
+         'ld hl,$F610F1','or a','sbc hl,de','jr nz,out_reject',
+         'ld a,(_fast_t6a04)','or a','jr z,out_reject',
+         'ld a,(_g_word8)','or a','jr z,out_reject',
+         'ld a,(_g_y)','cp 12','jr nc,out_reject',
+         'lea hl,iy','ld de,50','add hl,de','jr c,out_reject',
+         'pop hl','add iy,de','ld a,(ix+2)','add a,2','ld (ix+2),a',
+         'ld a,(ix+27)','sub 2','ld (ix+27),a')
+    load(2)
+    emit('out_iter:', 'call read','push af',
+         'ld l,(ix+9)','ld h,(ix+8)','inc.sis de','add.sis hl,de',
+         'ld e,l','ld d,h','pop af','push de','ld l,a','ld a,(_g_y)',
+         'call t6_store','pop de',
+         # OUTI and DJNZ both decrement B. POP restores both A and F.
+         'ld a,(ix+27)','add a,7','ld (ix+27),a',
+         'dec (ix+6)','dec (ix+6)','jr z,out_end',
+         'lea hl,iy','push de','ld de,71','add hl,de','jr c,out_pause',
+         'add iy,de','pop de','jr out_iter',
+         'out_pause:', 'pop de','ld hl,-4','jr out_finish',
+         'out_end:', 'push de','ld de,-5','add iy,de','pop de','ld hl,6',
+         'out_finish:', 'add hl,bc','ld c,l','ld b,h')
+    save(2)
+    emit('jp next_op')
