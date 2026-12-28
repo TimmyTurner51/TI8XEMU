@@ -160,6 +160,11 @@ emit('ld a,(bank_fetch)','cp $21','jr nz,fd_gate_off',
      'ld a,(stack_fetch)','cp $21','jr nz,fd_gate_off',
      'ld a,$D2','jr fd_gate_set','fd_gate_off:','ld a,$C3',
      'fd_gate_set:','ld (fd_gate),a')
+# Install ordinary slot-2 word loads and stores at map time. patch_bias
+# emits a jump to the bus helper for flash, split pages or null bases.
+for kind,op in [('read',42),('write',34)]:
+    emit(f'ld hl,(_fast_{kind}_bias+6)',f'ld de,word_base_{op}',
+         f'ld bc,word_generic_{op}','call patch_bias')
 emit('ld hl,(_fast_write_bias+6)','ld de,fd_bias','ld bc,fd_unmapped','call patch_bias')
 # Precompute lcd_call eligibility and host pointers once per mapping change.
 emit('ld hl,0','ld a,(_fast_pattern+3)','ld de,_fast_pattern+6','ex de,hl','and (hl)','ex de,hl','jr z,set_lcd_call',
@@ -476,17 +481,23 @@ for op in range(256):
         end(13 if p==3 else 7)
     elif op in (0x22,0x2a):
         emit('call fetch16')
+        if op==0x2a:
+            emit('ld a,b','sub $C1','cp $3E','jr nc,word_single',
+                 'inc hl','ld a,(hl)','cp $ED','jp z,word_follow',
+                 'cp $11','jp z,word_follow','word_single:')
         # Only the fixed handler uses the inline word path. The JIT
         # copies the original generic call, since an external branch
         # cannot move with the template. A split word stays on the bus.
         kind='write' if op==0x22 else 'read'
         emit('ld a,d','sub $80','cp $3F',f'jr nc,word_generic_{op}',
-             f'ld hl,(_fast_{kind}_bias+6)','ld a,h','or l',f'jr z,word_generic_{op}',
+             f'word_base_{op}:','ld hl,0',
              'add hl,de')
         if op==0x22:
             emit('ld a,(ix+11)','ld (hl),a','inc hl','ld a,(ix+10)','ld (hl),a')
         else:
-            emit('ld a,(hl)','ld (ix+11),a','inc hl','ld a,(hl)','ld (ix+10),a')
+            # The $BFxx exclusion leaves room for the unused third byte.
+            emit('ld de,(hl)')
+            save(2)
         emit(f'jr word_retire_{op}',f'word_generic_{op}:',f'call {kind}16')
         if op==0x2a:save(2)
         end(16)
@@ -689,8 +700,8 @@ for op in range(256):
              'cp 6','jr z,in_bank','cp 14','jr z,in_high','cp 15','jp nz,in_generic',
              'ld a,(_g_portreg+15)','jp in_done','in_high:','ld a,(_g_portreg+14)','jp in_done',
              'in_bank:','ld a,(_g_bank_a_page)','jp in_done',
-             'cse_link_in:','ld hl,_g_port_reads','call count_in','ld a,(_g_link_data)','jp in_done',
-             'cse_latch_in:','ld hl,_g_port_reads+36','call count_in','ld a,(_g_portreg+9)','jp in_done',
+             'cse_link_in:','exx','ld hl,_g_port_reads','call count_in','ld a,(_g_link_data)','jp masked_input',
+             'cse_latch_in:','exx','ld hl,_g_port_reads+36','call count_in','ld a,(_g_portreg+9)','jp masked_input',
              'count_in:','inc (hl)','ret nz','inc hl','inc (hl)','ret nz','inc hl','inc (hl)','ret nz','inc hl','inc (hl)','ret',
              'in_se:','ld a,e','cp $11','jp z,t6_read','or a','jp z,link_read','cp 2','jp z,status_read')
         for port,name in [(0x20,'_g_portreg+32'),(9,'_g_portreg+9'),(0x21,'_g_port21'),(6,'_g_bank_a_page')]:
@@ -698,8 +709,8 @@ for op in range(256):
         # The SE polls the ordinary port latch 45h. Preserve port read
         # count and the current value, even after guest writes.
         emit('cp $45','jr nz,in_generic',
-             'poll_45:','ld hl,_g_port_reads+276','call count_in',
-             'ld a,(_g_portreg+$45)','jp in_done')
+             'poll_45:','exx','ld hl,_g_port_reads+276','call count_in',
+             'ld a,(_g_portreg+$45)','jp masked_input')
         emit('in_generic:','dec.sis bc','dec.sis bc','ld hl,_g_dbg_cur_pc','ld (hl),c','inc hl','ld (hl),b',
              'inc.sis bc','inc.sis bc','ld e,a','ld d,(ix+4)',
              'push bc','push iy','push ix','push de','call _mem_in','pop de',
@@ -914,12 +925,17 @@ emit('ld d,h')
 flags('d')
 emit('ld a,(ix+27)','add a,3','ld (ix+27),a','ld de,19','add iy,de',
      'jp nc,next_op','jp finished')
-from fused import emit_blocks
+from fused import emit_blocks, successors
+successors(emit,load,save)
 emit_blocks(emit,load,save,flags)
 for op,handler in [(0xf3,'do_di'),(0xfb,'do_ei'),(0xd3,'op_out'),(0xcb,'do_cb'),(0xed,'do_ed')]:
     table[op]=handler
 for op in (7,15,23,31):
     table[op]=f'rot_{op}'
+# Direct jumps to op_19 may have consumed the source pointer.
+# Only probe a run when entering through the mapped opcode table.
+table[0x19]='probe_add'
+table[0x17]='probe_rotate'
 for t in sorted(times):
     if t==10: continue
     emit(f'done_{t}:','inc (ix+27)',f'ld de,{t}','add iy,de','jp nc,next_op','jp finished')

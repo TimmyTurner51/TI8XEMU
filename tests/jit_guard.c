@@ -36,6 +36,84 @@ static unsigned timed_checks;
  * enough to publish either loop. Then edit the logic opcode in place. */
 static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries,stride_next_pc,stride_iterations;
 
+/* Change opcodes, addresses and data at the same guest PC. Sample
+ * either side of each retirement, including the long-budget word path.
+ * Code at FFFD wraps through slot zero. Only the disposable image changes. */
+static unsigned rotate_pc,rotations,pair_pc,test_pc,branch_pc,mask_pc,pair_hits,test_hits,branch_hits,mask_hits;
+static void successor_case(unsigned n){
+    static const unsigned ticks[]={1,10,11,12,13,14,16,17,18,19,20,21,
+                                   25,26,27,28,29,35,36,37,47,256,257,500};
+    static const unsigned char code[][12]={
+        {0x2a,0,0x85,0x11,1,0x80,0x19,0x76},
+        {0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0x76},
+        {0x2a,0xff,0xbf,0xed,0x5b,0xff,0xff,0x19,0x76},
+        {0x2a,0,0x85,0xed,0x4b,2,0x85,0x19,0x76},
+        {0x2a,0,0x85,0x11,1,0x80,0x09,0x76},
+        {0x3a,0,0x85,0xbe,0x28,1,0x04,0x76},
+        {0x3a,0,0x85,0xbe,0x20,1,0x04,0x76},
+        {0x3a,0,0x85,0xb7,0x28,1,0x04,0x76},
+        {0x3a,0,0x85,0xa7,0x20,1,0x04,0x76},
+        {0xdb,0x45,0xe6,3,0x20,1,0x04,0x76},
+        {0xdb,0x45,0xe6,0,0x28,1,0x04,0x76},
+        {0xdb,0x45,0xf6,3,0x20,1,0x04,0x76},
+        {0x19,0x3a,0,0x85,0xbe,0x28,1,0x04,0x76},
+        {0x19,0x3a,0,0x85,0xbe,0x20,1,0x04,0x76},
+        {0x19,0x3a,0,0x85,0xb7,0x20,1,0x04,0x76},
+        {0x17,0x38,2,0x1c,0x68,0x10,0xf9,0x76},
+        {0x17,0x38,2,0x1c,0x68,0x10,0xf9,0x76},
+        {0x17,0x38,1,0x1c,0x68,0x10,0xf9,0x76},
+        {0x22,0,0x85,0x21,0,0,0x2a,0,0x85,0x76}
+    };
+    enum { WINDOWS=sizeof ticks/sizeof *ticks, TOTAL=4*WINDOWS*(sizeof code/sizeof *code) };
+    if(n){
+        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
+        fputc(mem_peek_byte(counters+4*0x45),out);
+        fputc(mem_peek_byte(counters+4*0x45+1),out);
+    }
+    if(n==TOTAL){
+        fprintf(stderr,"Successors %u cases, word %u test %u branch %u mask %u rotate %u\n",
+                TOTAL,pair_hits,test_hits,branch_hits,mask_hits,rotations);
+        if(mem_peek_byte(mode) && (!rotations || !pair_hits || !test_hits || !branch_hits || !mask_hits))exit(91);
+        if(fclose(out))exit(96);
+        if(mem_peek_byte(mode)==1){native_case();return;}
+        exit(0);
+    }
+    unsigned kind=n/(4*WINDOWS),variant=n%4,t=ticks[n/4%WINDOWS];
+    unsigned pc=(unsigned[]){0xdc80,0x3520,0xfffd,0xde20}[variant];
+    for(unsigned j=0;j<sizeof *code;j++){
+        unsigned a=(pc+j)&65535;
+        mem_poke_byte(mem_peek_long(rdbase+3*(a>>14))+(a&16383),code[kind][j]);
+    }
+    unsigned ram=mem_peek_long(rdbase+6);
+    mem_poke_byte(ram+0x500,variant?0xa8:0);
+    mem_poke_byte(ram+0x501,0xff);mem_poke_byte(ram+0x502,0xa8);mem_poke_byte(ram+0x503,0x81);
+    mem_poke_byte(latches+0x45,0x2b);
+    native_word(counters+4*0x45,0xff);
+    unsigned char state[52]={pc,pc>>8,0xd0,0xff,0x77,0xf1,0x5e,0xfe,3,1,0x85,2};
+    mem_poke_byte(ram+0x803,0xa8);
+    if(kind==18){
+        /* Alternate RAM pages, including a read-only window and a
+         * null fast bias. A stale cached pointer gives the wrong HL. */
+        unsigned other=mem_peek_long(rdbase+9);
+        unsigned page=variant&1?other:other+0x4000;
+        host_pointer(rdbase+6,page);
+        host_pointer(read_bias+6,variant==2?0:page-0x8000);
+        host_pointer(write_base+6,variant==1?0:page);
+        host_pointer(write_bias+6,variant==1?0:page-0x8000);
+        mem_poke_byte(page+0x500,variant+1);
+        mem_poke_byte(page+0x501,0x61);
+        mem_poke_byte((page==other?other+0x4000:other)+0x500,0xa3);
+    }else if(kind>=15){
+        state[4]=variant==3?0xfe:0xff;
+        state[5]=kind==16?0xfe:0xc5;
+        state[6]=kind==16?1:8;
+    }
+    state[27]=0xfe;state[30]=1;state[34]=255;
+    state[36]=10000-t;state[37]=(10000-t)>>8;
+    for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
+    checkpoints++;
+}
+
 /* Exercise the same synthetic program through the reference CPU,
  * fixed dispatcher and JIT. End the slice before, on and after each
  * possible repeated decimal iteration. Include all eight output bytes
@@ -43,16 +121,12 @@ static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries,stride_next
 static void decimal_case(unsigned n){
     static const unsigned budgets[]={291,292,293,301,302,306,307,597,598,599,903,904,905,1209,1210,1500};
     unsigned ram=mem_peek_long(rdbase+6),rom=mem_peek_long(rdbase);
-    if(n){
+    if(n && n<=256){
         unsigned q=ram+0x160+2*((n-1)%4);
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         fputc(mem_peek_byte(q),out);fputc(mem_peek_byte(q+1),out);
     }
-    if(n==256){
-        if(fclose(out))exit(96);
-        if(mem_peek_byte(mode)==1){native_case();return;}
-        exit(0);
-    }
+    if(n>=256){successor_case(n-256);return;}
     unsigned t=budgets[(n/4)%16],variant=n/64;
     decimal_program(rom,0x3620,variant!=0,-1);
     mem_poke_byte(rom+0x3620+58,0x76);
@@ -574,6 +648,11 @@ static void run_case(void){
 void observe_jit(unsigned pc){
     if(native_index){if(pc==frame)native_case();return;}
     if(pc==frame)run_case();
+    if(pc==rotate_pc)rotations++;
+    if(pc==pair_pc)pair_hits++;
+    if(pc==test_pc)test_hits++;
+    if(pc==branch_pc)branch_hits++;
+    if(pc==mask_pc)mask_hits++;
     if(checkpoints>BASE_CASES){
         /* Time just the successful checks on identical 16-byte blocks.
          * Skip preflight, edited operands and all shorter children. */
@@ -639,6 +718,11 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"rotate_loop"))rotate_pc=addr;
+        if(!strcmp(sym,"word_pair"))pair_pc=addr;
+        if(!strcmp(sym,"add_direct"))test_pc=addr;
+        if(!strcmp(sym,"test_direct"))branch_pc=addr;
+        if(!strcmp(sym,"masked_input"))mask_pc=addr;
         if(!strcmp(sym,"_charge"))charge_pc=addr;
         if(!strcmp(sym,"_fast_account"))account_pc=addr;
         if(!strcmp(sym,"_fast_count"))fast_count_pc=addr;

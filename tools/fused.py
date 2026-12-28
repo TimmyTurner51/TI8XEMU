@@ -251,3 +251,82 @@ def stride_output(emit,load,save):
          'out_finish:', 'add hl,bc','ld c,l','ld b,h')
     save(2)
     emit('jp next_op')
+
+def successors(emit,load,save):
+    # ADD HL,DE / LD A,(nn) / CP (HL) / JR cc. CP replaces all
+    # arithmetic flags. Use ordinary reads, including across slots.
+    # Only probe code in the first two banks. Exclude both
+    # edges of each bank and require an unsplit second mapping.
+    emit('probe_add:','inc hl','ld a,(hl)','cp $3A','jp nz,op_19',
+         'ld a,iyh','inc a','jp z,op_19','ld a,b','dec a','cp $3E','jr c,add_direct',
+         'sub $40','cp $3E','jp nc,op_19','ld a,(bank_fetch)','cp $21','jp nz,op_19',
+         'add_direct:','inc hl','ld de,0','ld e,(hl)','inc hl','ld d,(hl)',
+         'inc hl','ld a,(hl)','cp $BE','jp nz,op_19','inc hl','push hl',
+         'call read','ld (ix+4),a')
+    load(2,'hl',short=True)
+    load(1,short=True)
+    emit('add.sis hl,de')
+    save(2,'hl')
+    emit('ld de,0','ld d,h','ld e,l','call read','ld e,a',
+         'ld a,(ix+4)','cp e','push af','pop hl','ld a,e','xor l','and $28',
+         'xor l','ld (ix+5),a','pop hl',
+         'inc bc','inc bc','inc bc','inc bc',
+         'exx','inc d','inc d','inc d','ld c,31','add iy,bc','exx','jr test_direct')
+
+    # A direct IN latch cannot change the mapping or the interrupt
+    # line. HL was kept in the main bank during the counter update.
+    # AND fits the four-byte fetch window even at a split mapping.
+    emit('masked_input:','exx','ld e,a','inc hl','ld a,(hl)','cp $E6',
+         'jr nz,mask_single','ld a,iyh','inc a','jr z,mask_single',
+         'inc hl','ld a,e','and (hl)','ld (ix+4),a','call cold_flags',
+         'inc.sis bc','inc.sis bc','exx','inc d','inc d','ld c,18','add iy,bc','exx',
+         'ld a,b','dec a','cp $3E','jp nc,next_op','inc hl',
+         'test_direct:','ld a,(hl)','cp $28','jr z,test_z',
+         'cp $20','jp nz,next_op','inc bc','jp op_20','test_z:','inc bc','jp op_28',
+         'mask_single:','ld a,e','jp in_done')
+
+    # LD HL,(nn) / LD DE,nn or LD DE,(nn) / optional ADD HL,DE.
+    # Bias the first read once and retain its value in a host pair.
+    # The caller has checked that PC+3 is in C100..FEFF. The first
+    # operand must fit a direct page including the ignored high byte.
+    # The second goes through read16, which handles wrap and splits.
+    emit('word_follow:',
+         'ld a,(stack_fetch)','cp $21','jp nz,word_single',
+         'ld a,iyh','inc a','jp z,word_single',
+         'ld a,d','sub $80','cp $3F','jp nc,word_single',
+         'ld a,(hl)','inc hl','cp $11','jr z,word_immediate',
+         'ld a,(hl)','cp $5B','jp nz,word_single','inc hl',
+         'push hl','ld hl,(_fast_read_bias+6)','ld a,h','or l','jr z,word_miss',
+         'add hl,de','ld de,(hl)','pop hl','push de',
+         'ld de,0','ld e,(hl)','inc hl','ld d,(hl)','inc hl',
+         'push hl','call read16','pop hl','inc bc','inc bc','inc bc','inc bc',
+         'exx','inc d','inc d','inc d','ld c,36','add iy,bc','exx','jr word_pair',
+         'word_miss:','pop hl','jp word_single',
+         'word_immediate:','push hl','ld hl,(_fast_read_bias+6)',
+         'ld a,h','or l','jr z,word_miss','add hl,de','ld de,(hl)','pop hl','push de',
+         'ld de,(hl)','inc hl','inc hl','inc bc','inc bc','inc bc',
+         'exx','inc d','inc d','ld c,26','add iy,bc','exx','word_pair:')
+    save(1)
+    emit('ld a,(hl)','pop hl','cp $19','jr nz,word_result',
+         'inc bc','add.sis hl,de','call add16_flags',
+         'inc (ix+27)','ld de,11','add iy,de','word_result:')
+    save(2,'hl')
+    emit('jp next_op')
+
+    # RLA / JR C,+2 / two skipped bytes / DJNZ back. A run of
+    # high bits takes the branch every time. The alternate path
+    # can contain arbitrary bytes and must never be speculated.
+    # B=1..8 needs at most 227 T-states. JR and DJNZ preserve F.
+    emit('probe_rotate:','ld a,(ix+4)','inc a','jp nz,rot_23',
+         'ld a,b','dec a','cp $3E','jp nc,rot_23','ld a,iyh','inc a','jp z,rot_23',
+         'ld a,(ix+6)','dec a','cp 8','jp nc,rot_23','push hl',
+         'inc hl','ld a,(hl)','cp $38','jr nz,rotate_miss','inc hl','ld a,(hl)',
+         'cp 2','jr nz,rotate_miss','inc hl','inc hl','inc hl','ld a,(hl)',
+         'cp $10','jr nz,rotate_miss','inc hl','ld a,(hl)','cp $F9','jr nz,rotate_miss',
+         'pop hl','ld hl,6','add hl,bc','ld b,h','ld c,l','push bc',
+         'ld b,(ix+6)','ld hl,29','ld h,b','mlt hl','ld de,-5','add hl,de',
+         'ex de,hl','add iy,de','ld a,b','add a,a','add a,b','add a,(ix+27)',
+         'ld (ix+27),a','ld a,(ix+5)','rrca','ld a,$FF','rotate_loop:',
+         'rla','djnz rotate_loop','ld (ix+6),b','pop bc','ld (ix+4),a',
+         'and $28','or 1','ld e,a','ld a,(ix+5)','and $C4','or e','ld (ix+5),a',
+         'jp next_op','rotate_miss:','pop hl','jp rot_23')

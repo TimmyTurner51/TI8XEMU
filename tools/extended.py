@@ -99,6 +99,8 @@ def extras(emit, end, load, save, flags):
          'ld (_g_rdbase+6),hl','ld (_g_wrbase+6),hl','ld de,-32768','add hl,de',
          'ld (_fast_read_bias+6),hl','ld (_fast_write_bias+6),hl',
          'ld (high_fetch+1),hl','ld (read_2+1),hl','ld (fast_store_2+1),hl','ld (fd_bias+1),hl',
+         # The guard above requires an already writable RAM mapping.
+         'ld (word_base_42+1),hl','ld (word_base_34+1),hl',
          'ld hl,(_g_map_gen)','inc hl','ld (_g_map_gen),hl','pop de',
          'cse_out7_peek:','ld a,iyh','inc a','jp z,done_11',
          'ld a,e','cp $7E','jr z,cse_out7_exit','cp $CB','jp nz,done_11',
