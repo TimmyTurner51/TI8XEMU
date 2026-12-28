@@ -84,6 +84,96 @@ static void lcd_port_case(unsigned n,unsigned sp,unsigned ram,bool verify){
     }
 }
 
+/* Check the actual linked CE helpers against independent host arithmetic.
+ * These run last. The simulated page table can be replaced here. */
+static unsigned charge_pc,bc_pc,nz_pc,flags_pc,read_pc,write_pc,stream_pc,cmd_addr;
+static unsigned account_pc,fast_count_pc,count_addr;
+enum { FLAG_TESTS=3*256, CLOCK_TESTS=3*256, BUS_TESTS=32, STREAM_TESTS=40,
+       HELPERS=FLAG_TESTS+CLOCK_TESTS+BUS_TESTS+STREAM_TESTS };
+static unsigned helper_case(unsigned i,unsigned sp,unsigned ram,bool check){
+    if(i<FLAG_TESTS){
+        unsigned value=i&255, kind=i>>8;
+        unsigned word=((value&0xaa)<<8)|(value&0x55);
+        unsigned f=(value&0xa8)|(!value?64:0)|(!__builtin_parity(value)?4:0);
+        if(check){
+            if(!kind){
+                if(cpu.registers.A!=f)exit(70);
+            }else if(mem_peek_byte(g+4)!=value || mem_peek_byte(g+5)!=f ||
+                     mem_peek_short(g+6)!=(kind==1?0x5aa5:((word>>8)|((word&255)<<8))))exit(71);
+        }else{
+            mem_poke_byte(g+6,0xa5);mem_poke_byte(g+7,0x5a);
+            native_word(sp+3,kind?g:value);native_word(sp+6,word|0xab0000);
+        }
+        return !kind?flags_pc:kind==1?nz_pc:bc_pc;
+    }
+    i-=FLAG_TESTS;
+    if(i<CLOCK_TESTS){
+        unsigned kind=i>>8;
+        i&=255;
+        unsigned start=(unsigned[]){0,0x00ffffef,0x7fffffff,0xffffffff}[i%4];
+        unsigned cycles=i*65537u,refresh=i*13+57;
+        if(check){
+            unsigned actual=mem_peek_long(g+36)|((unsigned)mem_peek_byte(g+39)<<24);
+            unsigned fast=mem_peek_long(count_addr)|((unsigned)mem_peek_byte(count_addr+3)<<24);
+            if(actual!=start+(kind==2?0:cycles) || fast!=~start+(kind?cycles:0) ||
+               mem_peek_byte(g+27)!=(kind?i:((i&128)|((i+refresh)&127))))exit(72);
+        }else{
+            mem_poke_byte(g+27,i);native_word(g+36,start);mem_poke_byte(g+39,start>>24);
+            native_word(count_addr,~start);mem_poke_byte(count_addr+3,(~start)>>24);
+            native_word(sp+3,kind==2?cycles:g);
+            native_word(sp+6,kind==1?cycles:refresh);native_word(sp+9,cycles);
+        }
+        return kind==2?fast_count_pc:kind==1?account_pc:charge_pc;
+    }
+    i-=CLOCK_TESTS;
+    if(i<BUS_TESTS){
+        unsigned slot=i/8,offset=(unsigned[]){0,1,0x3ffe,0x3fff}[(i/2)%4];
+        unsigned value=0xd1+i;
+        if(check){
+            if((i&1?mem_peek_byte(ram+offset):cpu.registers.A)!=value)exit(73);
+        }else{
+            for(unsigned j=0;j<4;j++){
+                native_word(rdbase+3*j,j==slot?ram:ram+16384);
+                native_word(write_base+3*j,j==slot?ram:ram+16384);
+            }
+            mem_poke_byte(ram+offset,i&1?0:value);
+            mem_poke_byte(ram+16384+offset,0);
+            native_word(sp+3,0xee0000|(slot<<14)|offset);native_word(sp+6,value);
+        }
+        return i&1?write_pc:read_pc;
+    }
+    i-=BUS_TESTS;
+    unsigned n=i%10+1,first=(i/10&1)?64-n:0;
+    unsigned initial=i/10==3?0xffffffff:0x00fffffa;
+    unsigned carry=i/10&1,mask=i&2?0x35:0x98;
+    if(!check){
+        native_word(sp+3,128+first);native_word(sp+6,ram);native_word(sp+9,ram+256);
+        native_word(sp+12,mask);native_word(sp+15,carry);native_word(sp+18,n);
+        native_word(lwrites,initial);mem_poke_byte(lwrites+3,initial>>24);
+        mem_poke_byte(ldirty,0);
+    }else if(mem_peek_byte(lx)!=first+n-1 || mem_peek_byte(ly)!=0 ||
+             mem_peek_byte(cmd_addr)!=32 || mem_peek_byte(ldirty)!=(n>1) ||
+             (mem_peek_long(lwrites)|((unsigned)mem_peek_byte(lwrites+3)<<24))!=initial+12*n)exit(74);
+    for(unsigned row=0;row<64;row++){
+        bool active=row>=first && row<first+n;
+        if(check){
+            if(mem_peek_byte(lrows+row)!=(active && row!=first))exit(75);
+        }else mem_poke_byte(lrows+row,0);
+        for(unsigned j=0;j<12;j++){
+            unsigned at=row*12+j,k=at-first*12;
+            uint8_t x=at*17,y=at*9+1,new_byte=((x^y)&mask)^y;
+            uint8_t a=at,b=at+13,d=new_byte^(row!=first);
+            if(!check){
+                if(active){mem_poke_byte(ram+k,x);mem_poke_byte(ram+256+k,y);}
+                mem_poke_byte(fb+at,a);mem_poke_byte(prev+at,b);mem_poke_byte(older+at,d);
+            }else if(mem_peek_byte(fb+at)!=(active?new_byte:a) ||
+                     mem_peek_byte(prev+at)!=(active?a:b) ||
+                     mem_peek_byte(older+at)!=(active?b:d))exit(76);
+        }
+        if(active){unsigned next=mask&1;mask=(mask>>1)|(carry<<7);carry=next;}
+    }
+    return stream_pc;
+}
 static void native_case(void){
     static unsigned row,mask,flags,room,changed,probe_slot,probe_id;
     static unsigned counter_at,expected,read_value,is_out;
@@ -91,10 +181,13 @@ static void native_case(void){
     const unsigned bases[]={fb,prev,older};
     unsigned ram=mem_peek_long(rdbase+9);
     unsigned i=native_index;
-    if(!i)stack_top=cpu.registers.SPL-128;
+    static unsigned saved_ram;
+    enum { PREVIOUS=PLANS+SPANS+PROBES+PORT_CASES+SCANS+LCD_CASES };
+    if(!i){stack_top=cpu.registers.SPL-128;saved_ram=ram;}
     else{
         if(cpu.registers.SPL!=stack_top+3)exit(80);
-        if(i<=PLANS){
+        if(i>PREVIOUS)helper_case(i-PREVIOUS-1,stack_top,saved_ram,true);
+        else if(i<=PLANS){
             if(mem_peek_byte(ram+4)!=row || mem_peek_byte(ram+7)!=mask ||
                mem_peek_byte(ram+5)!=flags || cpu.registers.HL!=room){
                 fprintf(stderr,"Row plan mismatch at %u\n",i-1);
@@ -129,7 +222,8 @@ static void native_case(void){
             exit(86);
         }
     }
-    if(i==PLANS+SPANS+PROBES+PORT_CASES+SCANS+LCD_CASES){
+    if(i==PREVIOUS+HELPERS){
+        fprintf(stderr,"%u CPU, bus and row checks passed\n",HELPERS);
         fprintf(stderr,"LCD data cases passed: %u\n",LCD_CASES);
         fprintf(stderr,"Decimal scanner checks passed: %u\n",SCANS);
         fprintf(stderr,"Native checks passed: %u plans, %u LCD spans, %u loop probes, %u port cases\n",
@@ -138,7 +232,8 @@ static void native_case(void){
     }
     unsigned sp=stack_top,entry;
     native_word(sp,frame);
-    if(i<PLANS){
+    if(i>=PREVIOUS)entry=helper_case(i-PREVIOUS,sp,saved_ram,false);
+    else if(i<PLANS){
         static const unsigned budgets[]={1990,2984,2985,3981,6965,8955,9950,10000};
         entry=plan_pc;
         mask=i&255;flags=(i>>8)&1;row=(i&8)?190:128;

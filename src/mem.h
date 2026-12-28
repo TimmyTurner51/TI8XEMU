@@ -54,22 +54,25 @@ void mem_invalidate_rom_dec(void);
 
 /* Per-16KiB-slot direct base pointers (defined in mem.c, recomputed only when a
  * bank register or the memory-map mode changes). The TI-84 has no memory-mapped
- * I/O, so a memory access is a single indexed load/store. These are exposed so
- * the read/write fast paths below inline straight into the CPU core (the eZ80
- * makes out-of-line calls expensive, and the CPU does ~4 of these per
- * instruction). A NULL read base means a flash page that straddles an AppVar
+ * I/O, so the interpreter and native core share indexed loads and stores.
+ * A NULL read base means a flash page that straddles an AppVar
  * chunk boundary or has a CSE session overlay. A NULL write base routes
  * flash commands to the bus, never to writable CE archive storage. */
 extern const uint8_t *g_rdbase[4];
 extern uint8_t       *g_wrbase[4];
 uint8_t mem_read_slow(uint16_t addr);
+void mem_flash_write(uint16_t addr,uint8_t value);
 
+#ifdef TI84EMU_CE
+/* Implemented in tools/native.py. Unmapped slots use the C bus. */
+uint8_t mem_read(uint16_t addr);
+void mem_write(uint16_t addr, uint8_t val);
+#else
 static inline uint8_t mem_read(uint16_t addr) {
     const uint8_t *b = g_rdbase[addr >> 14];
     return b ? b[addr & 0x3FFFu] : mem_read_slow(addr);
 }
 
-void mem_flash_write(uint16_t addr,uint8_t value);
 static inline void mem_write(uint16_t addr, uint8_t val) {
     uint8_t *b = g_wrbase[addr >> 14];
     if (b) {
@@ -77,6 +80,7 @@ static inline void mem_write(uint16_t addr, uint8_t val) {
     } else mem_flash_write(addr,val);
 }
 
+#endif
 uint8_t mem_in(uint16_t port);
 bool mem_link_poll(uint8_t expected, unsigned reads);
 void mem_out(uint16_t port, uint8_t val);

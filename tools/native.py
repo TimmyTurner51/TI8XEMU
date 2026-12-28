@@ -95,6 +95,43 @@ def native(emit):
          'exx','ld hl,12','ld h,a','mlt hl','ld bc,$D62C00','add hl,bc',
          'ld bc,12','ldir','exx',
          'djnz gray_byte','exx','pop iy','pop ix','ret')
+    # Shared byte bus for the C interpreter and slow native reads.
+    # A call adds one three-byte return PC to the caller's frame.
+    # Keep DE zero extended and check the entire 24-bit page pointer.
+    # Both slow exits tail-call C with the original arguments intact.
+    emit('public _mem_read','public _mem_write','extern _mem_read_slow',
+         '_mem_read:','ld bc,_g_rdbase','call byte_page','jp z,_mem_read_slow',
+         'add hl,de','ld a,(hl)','ret',
+         '_mem_write:','ld bc,_g_wrbase','call byte_page','jp z,_mem_flash_write',
+         'add hl,de','ex de,hl','ld hl,6','add hl,sp','ld a,(hl)','ld (de),a','ret',
+         'byte_page:','ld hl,6','add hl,sp','ld de,0','ld e,(hl)','inc hl',
+         'ld a,(hl)','and $3f','ld d,a','ld a,(hl)','rlca','rlca','and 3',
+         'ld hl,3','ld h,a','mlt hl','add hl,bc','ld hl,(hl)',
+         'ld bc,0','or a','sbc hl,bc','ret')
+    # Retire a batch from C. R wraps at seven bits. Add the low 24
+    # bits directly and propagate carry to the fourth byte of cycles.
+    emit('public _charge','_charge:','ld iy,0','add iy,sp','ld a,(iy+6)',
+         'ld de,(iy+9)','ld iy,(iy+3)','ld b,(iy+27)','add a,b',
+         'xor b','and 127','xor b','ld (iy+27),a',
+         'ld hl,(iy+36)','add hl,de','ld (iy+36),hl','ret nc','inc (iy+39)','ret')
+    # Native dispatch returns a delta. Repeats have already advanced
+    # guest time, so only update the native-cycle subtotal for those.
+    emit('extern _g_fast_cycles','public _fast_account','public _fast_count',
+         '_fast_account:','ld iy,0','add iy,sp','ld de,(iy+6)','ld iy,(iy+3)',
+         'ld hl,(iy+36)','add hl,de','ld (iy+36),hl','jr nc,add_fast',
+         'inc (iy+39)','jr add_fast',
+         '_fast_count:','ld hl,3','add hl,sp','ld de,(hl)',
+         'add_fast:','ld hl,(_g_fast_cycles)','add hl,de','ld (_g_fast_cycles),hl',
+         'ret nc','ld hl,_g_fast_cycles+3','inc (hl)','ret')
+    # LD A,B / OR C and the equivalent DE reduction use the same
+    # parity calculation. Replace X and Y with the guest result bits.
+    emit('public _finish_bc','public _finish_nz','public _sz53p',
+         '_finish_bc:','call finish_args','ld (iy+6),d','ld (iy+7),e','jr finish_pair',
+         '_finish_nz:','call finish_args',
+         'finish_pair:','ld a,d','or e','ld (iy+4),a','call result_flags','ld (iy+5),a','ret',
+         'finish_args:','ld iy,0','add iy,sp','ld de,(iy+9)','ld iy,(iy+6)','ret',
+         '_sz53p:','ld hl,3','add hl,sp','ld a,(hl)','or a',
+         'result_flags:','push af','pop hl','xor l','and $28','xor l','ret')
     # The C ABI pushes each argument in three-byte slots. Resolve the
     # top two address bits into one of four three-byte page pointers.
     # Keep the offset zero-extended, including after a guest wrap.
@@ -126,12 +163,21 @@ def native(emit):
     emit('extern _lcd_prev','extern _lcd_older','extern _g_fb',
          # Retain source, plane and dirty-map pointers between rows.
          # B in the source bank counts rows. Zero selects the one-row ABI.
-         'public _fast_rows','_fast_rows:','push ix','ld ix,0','add ix,sp','push iy',
-         'ld de,(ix+6)','ld hl,(ix+9)','ld c,(ix+12)','ld b,(ix+21)',
-         'ld a,(ix+24)','rrca','push af','exx','ld de,(ix+18)','push de','jr history_start',
+         # lcd84_stream(row,x,y,mask,carry,n) handles whole rows only.
+         # The planner bounds n to 1..10 and never crosses row 63.
+         'public _lcd84_stream','_lcd84_stream:','push ix','ld ix,0','add ix,sp','push iy',
+         'ld a,(ix+6)','add a,(ix+21)','dec a','and 63','ld (_g_x),a',
+         'xor a','ld (_g_y),a','ld a,32','ld (_g_last_cmd),a',
+         'ld hl,12','ld h,(ix+21)','mlt hl','ld de,(_g_data_writes)',
+         'add hl,de','ld (_g_data_writes),hl','jr nc,rows_counted',
+         'ld hl,_g_data_writes+3','inc (hl)','rows_counted:',
+         'ld de,(ix+9)','ld hl,(ix+12)','ld c,(ix+15)','ld b,(ix+21)',
+         'ld a,(ix+18)','rrca','push af','exx',
+         'ld de,0','ld a,(ix+6)','and 63','ld e,a','ld hl,_g_row_dirty','add hl,de','push hl',
+         'ld d,12','mlt de','jr history_start',
          'public _fast_history','_fast_history:', 'push ix','ld ix,0','add ix,sp','push iy',
-         'ld de,(ix+6)','ld hl,(ix+9)','ld c,(ix+12)','ld b,0','exx','history_start:',
-         'ld de,(ix+15)','ld hl,_lcd_older','add hl,de','push hl','pop ix',
+         'ld de,(ix+6)','ld hl,(ix+9)','ld c,(ix+12)','ld b,0','exx','ld de,(ix+15)',
+         'history_start:','ld hl,_lcd_older','add hl,de','push hl','pop ix',
          'ld hl,_lcd_prev','add hl,de','push hl','pop iy',
          'ld hl,_g_fb','add hl,de','history_row:','ld b,0')
     # Preserve the outgoing framebuffer triplet before replacing its

@@ -16,7 +16,7 @@ void gui_console_err_printf(const char *fmt,...){(void)fmt;}
 asic_rev_t gui_handle_reset(const boot_ver_t *b,asic_rev_t r,asic_rev_t d,
                             emu_device_t dev,bool *p){return ASIC_REV_AUTO;}
 
-static unsigned checks_pc,pops_pc,chain,frame,mode,rdbase,read_bias,dirty;
+static unsigned checks_pc,pops_pc,chain,frame,mode,rdbase,read_bias,write_base,dirty;
 static unsigned g,checkpoints,retchecks,retpops,joins;
 static FILE *out;
 static void host_pointer(unsigned addr,unsigned ptr){
@@ -29,7 +29,7 @@ static void host_pointer(unsigned addr,unsigned ptr){
  * Sweep both 16-byte windows, including the opcode, JP condition and
  * target. Also check short children and writes to the next opcode. */
 enum { BASE_CASES=9*112, PHASES=10, EDITS=37 };
-static unsigned guards,successor,drop,parents,children,drops,write_base,write_bias;
+static unsigned guards,successor,drop,parents,children,drops,write_bias;
 static uint64_t check_start,guard_cycles;
 static unsigned timed_checks;
 /* A single sample at any of the five instruction boundaries must be
@@ -639,6 +639,17 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_charge"))charge_pc=addr;
+        if(!strcmp(sym,"_fast_account"))account_pc=addr;
+        if(!strcmp(sym,"_fast_count"))fast_count_pc=addr;
+        if(!strcmp(sym,"_g_fast_cycles"))count_addr=addr;
+        if(!strcmp(sym,"_finish_bc"))bc_pc=addr;
+        if(!strcmp(sym,"_finish_nz"))nz_pc=addr;
+        if(!strcmp(sym,"_sz53p"))flags_pc=addr;
+        if(!strcmp(sym,"_mem_read"))read_pc=addr;
+        if(!strcmp(sym,"_mem_write"))write_pc=addr;
+        if(!strcmp(sym,"_lcd84_stream"))stream_pc=addr;
+        if(!strcmp(sym,"_g_last_cmd"))cmd_addr=addr;
         if(!strcmp(sym,"_jit_sbc_bc"))sub_bc=addr;
         if(!strcmp(sym,"_jit_short_de"))sub_de=addr;
         if(!strcmp(sym,"leaf_done"))leaf_done_pc=addr;
@@ -699,6 +710,8 @@ int main(int argc,char **argv){
     }
     fclose(map);
     if(!next_op_pc || !push_try_pc || !io_send_pc || !chain_add_pc || !chain_pop_pc || !copy_exit_pc || !ldir_pc)return 4;
+    if(!account_pc || !fast_count_pc || !count_addr)return 4;
+    if(!charge_pc || !bc_pc || !nz_pc || !flags_pc || !read_pc || !write_pc || !stream_pc || !cmd_addr)return 4;
     if(!lx || !ly || !ldirty || !lrows || !lcursor || !lwrites || !lword || !lgray || !lenable)return 4;
     if(!scan_pc || !decimal_pc || !page_ptr)return 4;
     if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;

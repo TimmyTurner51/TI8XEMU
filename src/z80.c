@@ -5,8 +5,8 @@
  */
 #include "z80.h"
 #include "cseboot.h"
-#ifdef TI84EMU_CE
 #include <stddef.h>
+#ifdef TI84EMU_CE
 /* Native handlers use fixed displacements into this structure. */
 _Static_assert(sizeof(Z80)==48 && offsetof(Z80,pc)==0 && offsetof(Z80,sp)==2 &&
                offsetof(Z80,a)==4 && offsetof(Z80,l)==11 && offsetof(Z80,a_)==12 &&
@@ -17,7 +17,6 @@ _Static_assert(sizeof(Z80)==48 && offsetof(Z80,pc)==0 && offsetof(Z80,sp)==2 &&
 #endif
 #include "mem.h"
 #include "lcd84.h"
-#include <stddef.h>
 #include <string.h>
 
 #define CF Z80_FLAG_C
@@ -31,18 +30,15 @@ _Static_assert(sizeof(Z80)==48 && offsetof(Z80,pc)==0 && offsetof(Z80,sp)==2 &&
 
 /* ---- memory / fetch helpers ---- */
 
-static inline uint8_t rb(uint16_t a) { return mem_read(a); }
-static __attribute__((noinline)) void wb(uint16_t a, uint8_t v) { mem_write(a, v); }
-
 static __attribute__((noinline)) uint16_t rw(uint16_t a) {
-    return (uint16_t)(rb(a) | ((uint16_t)rb((uint16_t)(a + 1)) << 8));
+    return (uint16_t)(mem_read(a) | ((uint16_t)mem_read((uint16_t)(a + 1)) << 8));
 }
 static __attribute__((noinline)) void ww(uint16_t a, uint16_t v) {
-    wb(a, (uint8_t)v);
-    wb((uint16_t)(a + 1), (uint8_t)(v >> 8));
+    mem_write(a, (uint8_t)v);
+    mem_write((uint16_t)(a + 1), (uint8_t)(v >> 8));
 }
 
-static __attribute__((noinline)) uint8_t fetch(Z80 *c) { return rb(c->pc++); }
+static __attribute__((noinline)) uint8_t fetch(Z80 *c) { return mem_read(c->pc++); }
 static __attribute__((noinline)) uint16_t fetch16(Z80 *c) {
     uint8_t lo = fetch(c);
     uint8_t hi = fetch(c);
@@ -51,11 +47,16 @@ static __attribute__((noinline)) uint16_t fetch16(Z80 *c) {
 
 /* ---- register pair access ---- */
 
+#ifdef TI84EMU_CE
+/* Shared CE helpers use the register layout checked above. */
+extern void charge(Z80 *c, unsigned rm, unsigned cyc);
+#else
 static __attribute__((noinline)) void charge(Z80 *c, unsigned rm, unsigned cyc) {
     c->r = (uint8_t)((c->r & 128u) | ((c->r + rm) & 127u));
     c->cycles += cyc;
 }
 
+#endif
 static __attribute__((noinline)) uint16_t get_bc(const Z80 *c) { return (uint16_t)((c->b << 8) | c->c); }
 static __attribute__((noinline)) uint16_t get_de(const Z80 *c) { return (uint16_t)((c->d << 8) | c->e); }
 static __attribute__((noinline)) uint16_t get_hl(const Z80 *c) { return (uint16_t)((c->h << 8) | c->l); }
@@ -68,6 +69,14 @@ static __attribute__((noinline)) void set_af(Z80 *c, uint16_t v) { c->a = (uint8
 
 /* ---- flag helpers ---- */
 
+static __attribute__((noinline)) uint8_t sz53(uint8_t r) {
+    return (uint8_t)((r & (SF | XF | YF)) | (r == 0 ? ZF : 0));
+}
+#ifdef TI84EMU_CE
+extern uint8_t sz53p(uint8_t r);
+extern void finish_nz(Z80 *c, uint16_t v);
+extern void finish_bc(Z80 *c, uint16_t v);
+#else
 static inline int parity8(uint8_t v) {
     v ^= (uint8_t)(v >> 4);
     v ^= (uint8_t)(v >> 2);
@@ -75,9 +84,6 @@ static inline int parity8(uint8_t v) {
     return (~v) & 1; /* 1 = even parity -> PF set */
 }
 
-static __attribute__((noinline)) uint8_t sz53(uint8_t r) {
-    return (uint8_t)((r & (SF | XF | YF)) | (r == 0 ? ZF : 0));
-}
 static __attribute__((noinline)) uint8_t sz53p(uint8_t r) {
     return (uint8_t)(sz53(r) | (parity8(r) ? PF : 0));
 }
@@ -89,8 +95,10 @@ static __attribute__((noinline)) void finish_bc(Z80 *c, uint16_t v) {
     set_bc(c, v);
     finish_nz(c, v);
 }
+#endif
 static __attribute__((noinline)) void exx(Z80 *c) {
-    uint8_t *p1 = &c->b, *p2 = &c->b_;
+    unsigned char *p1=(unsigned char *)c+offsetof(Z80,b);
+    unsigned char *p2=(unsigned char *)c+offsetof(Z80,b_);
     for (unsigned i = 0; i < 6; i++) { uint8_t t = p1[i]; p1[i] = p2[i]; p2[i] = t; }
 }
 
@@ -244,10 +252,10 @@ static void neg(Z80 *c) {
 
 static void rld_rrd(Z80 *c, int is_rrd) {
     uint16_t hl = get_hl(c);
-    uint8_t m = rb(hl);
+    uint8_t m = mem_read(hl);
     uint8_t new_m = is_rrd ? (uint8_t)((m >> 4) | (c->a << 4)) : (uint8_t)((m << 4) | (c->a & 0x0F));
     c->a = (uint8_t)((c->a & 0xF0) | (is_rrd ? (m & 0x0F) : (m >> 4)));
-    wb(hl, new_m);
+    mem_write(hl, new_m);
     c->f = (uint8_t)((c->f & CF) | sz53p(c->a));
 }
 
@@ -255,14 +263,14 @@ static void rld_rrd(Z80 *c, int is_rrd) {
 
 static __attribute__((noinline)) void push16(Z80 *c, uint16_t v) {
     c->sp = (uint16_t)(c->sp - 1);
-    wb(c->sp, (uint8_t)(v >> 8));
+    mem_write(c->sp, (uint8_t)(v >> 8));
     c->sp = (uint16_t)(c->sp - 1);
-    wb(c->sp, (uint8_t)v);
+    mem_write(c->sp, (uint8_t)v);
 }
 static __attribute__((noinline)) uint16_t pop16(Z80 *c) {
-    uint8_t lo = rb(c->sp);
+    uint8_t lo = mem_read(c->sp);
     c->sp = (uint16_t)(c->sp + 1);
-    uint8_t hi = rb(c->sp);
+    uint8_t hi = mem_read(c->sp);
     c->sp = (uint16_t)(c->sp + 1);
     return (uint16_t)(lo | ((uint16_t)hi << 8));
 }
@@ -271,8 +279,8 @@ static __attribute__((noinline)) uint16_t pop16(Z80 *c) {
 
 static uint8_t block_ld(Z80 *c, int inc, int repeat) {
     uint16_t hl = get_hl(c), de = get_de(c), bc = (uint16_t)(get_bc(c) - 1);
-    uint8_t v = rb(hl);
-    wb(de, v);
+    uint8_t v = mem_read(hl);
+    mem_write(de, v);
     set_hl(c, (uint16_t)(hl + inc));
     set_de(c, (uint16_t)(de + inc));
     set_bc(c, bc);
@@ -288,7 +296,7 @@ static uint8_t block_ld(Z80 *c, int inc, int repeat) {
 
 static uint8_t block_cp(Z80 *c, int inc, int repeat) {
     uint16_t hl = get_hl(c), bc = (uint16_t)(get_bc(c) - 1);
-    uint8_t v = rb(hl), res = (uint8_t)(c->a - v);
+    uint8_t v = mem_read(hl), res = (uint8_t)(c->a - v);
     set_hl(c, (uint16_t)(hl + inc));
     set_bc(c, bc);
     uint8_t f = (uint8_t)((c->f & CF) | NF | (res & SF) | (res ? 0 : ZF) | (bc ? PF : 0));
@@ -304,11 +312,11 @@ static uint8_t block_cp(Z80 *c, int inc, int repeat) {
 static uint8_t block_io(Z80 *c, int inc, int repeat, int out) {
     uint16_t hl = get_hl(c);
     if (out) {
-        uint8_t v = rb(hl);
+        uint8_t v = mem_read(hl);
         c->b--;
         mem_out(get_bc(c), v);
     } else {
-        wb(hl, mem_in(get_bc(c)));
+        mem_write(hl, mem_in(get_bc(c)));
         c->b--;
     }
     set_hl(c, (uint16_t)(hl + inc));
@@ -319,29 +327,22 @@ static uint8_t block_io(Z80 *c, int inc, int repeat, int out) {
 
 /* ---- register file indirection for the main 8-bit op grid ---- */
 
-static __attribute__((noinline)) uint8_t reg_get(Z80 *c, int idx) {
-    switch (idx) {
-    case 0: return c->b;
-    case 1: return c->c;
-    case 2: return c->d;
-    case 3: return c->e;
-    case 4: return c->h;
-    case 5: return c->l;
-    case 6: return rb(get_hl(c));
-    default: return c->a;
-    }
+/* Register codes 0..5 follow the object representation. Use the
+ * whole object for indexing so no access runs past a field. */
+_Static_assert(offsetof(Z80,c)==offsetof(Z80,b)+1 &&
+               offsetof(Z80,d)==offsetof(Z80,b)+2 &&
+               offsetof(Z80,e)==offsetof(Z80,b)+3 &&
+               offsetof(Z80,h)==offsetof(Z80,b)+4 &&
+               offsetof(Z80,l)==offsetof(Z80,b)+5,"Z80 register order");
+static inline uint8_t *reg_byte(Z80 *c, unsigned idx) {
+    return idx==7 ? &c->a : (unsigned char *)c+offsetof(Z80,b)+idx;
 }
-static __attribute__((noinline)) void reg_set(Z80 *c, int idx, uint8_t v) {
-    switch (idx) {
-    case 0: c->b = v; break;
-    case 1: c->c = v; break;
-    case 2: c->d = v; break;
-    case 3: c->e = v; break;
-    case 4: c->h = v; break;
-    case 5: c->l = v; break;
-    case 6: wb(get_hl(c), v); break;
-    default: c->a = v; break;
-    }
+static __attribute__((noinline)) uint8_t reg_get(Z80 *c, unsigned idx) {
+    return idx==6 ? mem_read(get_hl(c)) : *reg_byte(c,idx);
+}
+static __attribute__((noinline)) void reg_set(Z80 *c, unsigned idx, uint8_t v) {
+    if(idx==6)mem_write(get_hl(c),v);
+    else *reg_byte(c,idx)=v;
 }
 
 static __attribute__((noinline)) void alu(Z80 *c, int op, uint8_t v) {
@@ -405,9 +406,9 @@ static uint8_t exec_index_cb(Z80 *c, uint16_t *ireg) {
     uint16_t addr = (uint16_t)(*ireg + d);
     int reg = op & 7;
     c->wz = addr;
-    uint8_t r = cb_apply(c, op, rb(addr), (uint8_t)(addr >> 8));
+    uint8_t r = cb_apply(c, op, mem_read(addr), (uint8_t)(addr >> 8));
     if ((op & 0xC0) != 0x40) {
-        wb(addr, r);
+        mem_write(addr, r);
         if (reg != 6) reg_set(c, reg, r);
         return 23;
     }
@@ -495,12 +496,12 @@ static uint8_t exec_index(Z80 *c, uint16_t *ireg) {
     if (op >= 0x40 && op < 0xC0 && op != 0x76) {
         if ((op & 7) == 6) {
             uint16_t a = (uint16_t)(*ireg + (int8_t)fetch(c));
-            if (op < 0x80) reg_set(c, (op >> 3) & 7, rb(a));
-            else           alu(c, (op >> 3) & 7, rb(a));
+            if (op < 0x80) reg_set(c, (op >> 3) & 7, mem_read(a));
+            else           alu(c, (op >> 3) & 7, mem_read(a));
             return 19;
         }
         if ((op & 0xF8) == 0x70) {
-            wb((uint16_t)(*ireg + (int8_t)fetch(c)), reg_get(c, op & 7));
+            mem_write((uint16_t)(*ireg + (int8_t)fetch(c)), reg_get(c, op & 7));
             return 19;
         }
         if ((op & 0xC6) == 0x84) {
@@ -539,7 +540,7 @@ static uint8_t exec_index(Z80 *c, uint16_t *ireg) {
 
     case 0x34: case 0x35: case 0x36: {
         uint16_t a = (uint16_t)(*ireg + (int8_t)fetch(c));
-        wb(a, op == 0x36 ? fetch(c) : (op == 0x34 ? inc8(c, rb(a)) : dec8(c, rb(a))));
+        mem_write(a, op == 0x36 ? fetch(c) : (op == 0x34 ? inc8(c, mem_read(a)) : dec8(c, mem_read(a))));
         return op == 0x36 ? 19 : 23;
     }
 
@@ -635,12 +636,12 @@ static uint8_t exec(Z80 *c, uint8_t op) {
     /* LD (rr),A / A,(rr) and LD (nn),HL/A */
     if ((op & 0xE7) == 0x02) {
         uint16_t a = (op & 0x10) ? get_de(c) : get_bc(c);
-        if (op & 8) c->a = rb(a); else wb(a, c->a);
+        if (op & 8) c->a = mem_read(a); else mem_write(a, c->a);
         return 7;
     }
     if ((op & 0xE7) == 0x22) {
         uint16_t a = fetch16(c);
-        if (op & 0x10) { if (op & 8) c->a = rb(a); else wb(a, c->a); return 13; }
+        if (op & 0x10) { if (op & 8) c->a = mem_read(a); else mem_write(a, c->a); return 13; }
         else           { if (op & 8) set_hl(c, rw(a)); else ww(a, get_hl(c)); return 16; }
     }
     switch (op) {
@@ -782,6 +783,8 @@ _Static_assert(sizeof(int) == 3 && offsetof(Z80, pc) == 0 &&
     offsetof(Z80, r) == 27, "Update gen_fast.py for this CPU layout");
 extern void jit_sample(uint16_t pc,uint16_t sp,int slice);
 extern int fast_dispatch(Z80 *c, int remaining);
+extern void fast_account(Z80 *c, unsigned elapsed);
+extern void fast_count(unsigned elapsed);
 extern uint8_t fast_back(const uint8_t *src, uint8_t *dst, unsigned n);
 extern unsigned gray_plan(Z80 *c,unsigned room);
 extern uint8_t fast_copy(const uint8_t *src, uint8_t *dst, unsigned n);
@@ -927,7 +930,7 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
         if (room<310 || c->sp<0xf008 || off14(wz)>=0x3000 || off>=0x3000 ||
             !stack || !src || (read && !dst) || !fast_pattern[3] || !fast_pattern[6] ||
             memcmp(code,pre?preinc:read?input:output,9)) return false;
-        bool delayed=(rb(wz)&8)!=0;
+        bool delayed=(mem_read(wz)&8)!=0;
         unsigned n=1u+(delayed ? (room-310u)/310u : (room-310u)/160u);
         unsigned remaining=c->b ? c->b : 256u;
         if(n>remaining)n=remaining;
@@ -1091,7 +1094,7 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
     if (code[0] == 0xDB && !memcmp(code, poll, sizeof poll)) {
         unsigned n = room / 56u;
         if (count && n > count) n = count;
-        if (!mem_link_poll(rb(get_hl(c)), n)) return false;
+        if (!mem_link_poll(mem_read(get_hl(c)), n)) return false;
         count -= n;
         finish_bc(c, count);
         charge(c,8*n,56u*n - (count ? 0 : 5));
@@ -1135,8 +1138,7 @@ void z80_run(Z80 *c, uint32_t target) {
         }
         if (c->halted) {
             unsigned waits = (unsigned)(target - c->cycles + 3) / 4;
-            c->r = (c->r & 128) | ((c->r + waits) & 127);
-            c->cycles += waits * 4u;
+            charge(c, waits, waits * 4u);
             return;
         }
 #ifdef TI84EMU_CE
@@ -1147,8 +1149,7 @@ void z80_run(Z80 *c, uint32_t target) {
             uint8_t top = c->r & 0x80;
             int left = fast_dispatch(c, -n);
             c->r = top | (c->r & 127);
-            c->cycles += (unsigned)(n + left);
-            g_fast_cycles += (unsigned)(n + left);
+            fast_account(c, (unsigned)(n + left));
             if (left >= 0) {
 #if JIT
                 if(g_emu_core==EMU_CORE_FAST)
@@ -1157,12 +1158,14 @@ void z80_run(Z80 *c, uint32_t target) {
                 return;
             }
             if (g_int_line && c->iff1) continue; /* EI followed by RET */
-            uint32_t before = c->cycles;
+            /* A repeat fits one signed 24-bit dispatch budget. Unsigned
+             * subtraction recovers its cost even across counter wraps. */
+            unsigned before = (unsigned)c->cycles;
             if (left<=-84 && run_repeat(c, (unsigned)-left)) {
 #if JIT
                 batched=true;
 #endif
-                g_fast_cycles += c->cycles - before;
+                fast_count((unsigned)c->cycles - before);
                 continue;
             }
         }

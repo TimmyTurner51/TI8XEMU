@@ -51,7 +51,7 @@ fetch_bias=['extern _fetch_dirty','ld a,(_fetch_dirty)','or a','call nz,map_fetc
 # All instructions, including the stack and calls, run with ADL=1. Use SIS
 # for 16-bit pair operations. Keep all mapped addresses zero extended.
 emit('assume adl=1','section .text','public _fast_dispatch',
-     'extern _fast_read_bias','extern _fast_write_bias','extern _fast_slow','extern _mem_in','extern _g_dbg_cur_pc',
+     'extern _fast_read_bias','extern _fast_write_bias','extern _mem_in','extern _g_dbg_cur_pc',
      '_fast_dispatch:', 'push ix','push iy','ld ix,0','add ix,sp',
      'ld iy,(ix+12)','ld ix,(ix+9)','ld bc,0','ld c,(ix+0)','ld b,(ix+1)',
      'exx','ld bc,0','ld d,0','exx','ld a,(ix+27)','and $80','ld (refresh_top),a',
@@ -81,7 +81,7 @@ def map_address(write):
         emit('ld hl,0','add hl,de','pop af','ld (hl),a','ret')
 emit('public _jit_read','_jit_read:')
 map_address(False)
-emit('slow_read:', 'push bc','push iy','push ix','push de','call _fast_slow',
+emit('slow_read:', 'push bc','push iy','push ix','push de','call _mem_read',
      'pop de','pop ix','pop iy','pop bc','ret')
 map_address(True)
 emit('extern _mem_flash_write','no_write:','pop af','ld l,a','ld a,(_model)','cp 5','ret nz',

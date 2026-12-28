@@ -114,12 +114,7 @@ void lcd84_cmd(uint8_t cmd) {
         mark_all_rows();               /* scroll shifts the whole image */
     } else if (cmd >= 0x20) {          /* SYE: column address */
         g_y = (uint8_t)(cmd & 0x1Fu);
-    } else if (cmd >= 0x18) {          /* CHE: test mode (ignored) */
-        /* no-op */
-    } else if (cmd >= 0x10) {          /* OPA1: op-amp power (ignored) */
-        /* no-op */
-    } else if (cmd >= 0x08) {          /* OPA2: op-amp power (ignored) */
-        /* no-op */
+    } else if (cmd >= 0x08) {          /* Test and op-amp commands ignored. */
     } else if (cmd >= 0x04) {          /* UDE: cursor auto-increment mode */
         g_cursor = (uint8_t)(cmd & 0x03u);
     } else if (cmd >= 0x02) {          /* DPE: display on/off */
@@ -359,35 +354,22 @@ extern uint8_t fast_span(const uint8_t *,const uint8_t *,unsigned,unsigned,unsig
 /* Keep the data latch and dirty bits identical to consecutive port 11h
  * writes. A partial row or a nonstandard cursor uses normal device I/O. */
 #ifdef TI84EMU_CE
-extern void fast_rows(const uint8_t *,const uint8_t *,unsigned,unsigned,uint8_t *,unsigned,unsigned);
+/* lcd84_stream is the native multi-row entry in tools/native.py. */
 bool lcd84_can_stream(void){return lcd_gray && g_word8 && g_cursor==CUR_Y_UP;}
-/* The caller has checked every data byte, mask and scanline. */
-void lcd84_stream(uint8_t row,const uint8_t *x,const uint8_t *y,uint8_t mask,uint8_t carry,unsigned n){
-    unsigned first=row&63;
-    fast_rows(x,y,mask,first*12,g_row_dirty+first,n,carry);
-    g_data_writes+=12*n;
-    lcd84_begin_line(row+n-1);
-}
 #endif
-/* The two cursor commands and one complete 12-byte row. */
 void lcd84_row(uint8_t row,const uint8_t *x,const uint8_t *y,uint8_t mask){
     lcd84_begin_line(row);
-    if(lcd_gray && g_word8 && g_cursor==CUR_Y_UP){
-        if(fast_history(x,y,mask,(unsigned)g_x*12))mark_row(g_x);
-        g_data_writes+=12;
-    }else lcd84_mix(x,y,mask,12);
+    lcd84_mix(x,y,mask,FB_COLS);
 }
 uint8_t lcd84_mix(const uint8_t *x,const uint8_t *y,unsigned mask,unsigned n){
-    if (n<=12 && n && g_word8 && g_cursor==CUR_Y_UP && g_y+n<=12) {
-        unsigned start=(unsigned)g_x*12+g_y;
-        if(n==12 && lcd_gray){
-            if(fast_history(x,y,mask,start))mark_row(g_x);
-            g_data_writes+=12;
-            return g_fb[start+11];
-        }
-        if(fast_span(x,y,mask,start,n,lcd_gray))mark_row(g_x);
+    if (n && n<=FB_COLS && g_word8 && g_cursor==CUR_Y_UP && g_y+n<=FB_COLS) {
+        unsigned start=(unsigned)g_x*FB_COLS+g_y;
+        bool changed=n==FB_COLS && lcd_gray
+            ? fast_history(x,y,mask,start)
+            : fast_span(x,y,mask,start,n,lcd_gray);
+        if(changed)mark_row(g_x);
         g_y+=n;
-        if(g_y==12)g_y=0;
+        if(g_y==FB_COLS)g_y=0;
         g_data_writes+=n;
         return g_fb[start+n-1];
     }

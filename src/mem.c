@@ -834,11 +834,9 @@ void mem_shutdown(void) {
 #endif
 }
 
-static uint8_t ram_phys_read(uint32_t phys) {
-    if (!g_ram || phys >= TI84_RAM_SIZE) {
-        return 0xFF;
-    }
-    return g_ram[phys];
+/* RAM page selection ignores the flash selector and unused high bits. */
+static inline uint8_t *ram_page(uint8_t reg) {
+    return g_ram + ((unsigned)(reg & (TI84_RAM_PAGES-1u)) << 14);
 }
 
 /*
@@ -922,7 +920,7 @@ static uint8_t color_page(unsigned slot,uint8_t reg){
 }
 static uint8_t mapped_read(unsigned slot,uint8_t reg, uint16_t slot_off) {
     if (reg & 0x80u) {
-        return ram_phys_read((uint32_t)(((reg & (TI84_RAM_PAGES - 1u)) << 14) | slot_off));
+        return g_ram ? ram_page(reg)[slot_off] : 0xff;
     }
     if(model==MCSE){
         uint8_t p=color_page(slot,reg);
@@ -933,10 +931,10 @@ static uint8_t mapped_read(unsigned slot,uint8_t reg, uint16_t slot_off) {
 }
 
 /* Resolve one bank register to its read/write base pointers using the bit-7
- * flash/RAM rule (matches mapped_read/mapped_write). */
+ * flash/RAM rule (matches mapped_read). */
 static void set_slot_base(unsigned slot, uint8_t reg) {
     if (reg & 0x80u) {
-        uint8_t *p = g_ram + ((uint32_t)(reg & (TI84_RAM_PAGES - 1u)) << 14);
+        uint8_t *p = ram_page(reg);
         g_rdbase[slot] = p;
         g_wrbase[slot] = p;
     } else {
@@ -1054,7 +1052,7 @@ static void compressed_materialize_rdbase(void) {
 
     g_wrbase[0] = NULL;
     if (!g_mem_mode) {
-        uint8_t *p = g_ram + ((uint32_t)(g_bank_c_sel & (TI84_RAM_PAGES - 1u)) << 14);
+        uint8_t *p = ram_page(g_bank_c_sel);
         g_rdbase[3] = p;
         g_wrbase[3] = p;
     }
@@ -1071,7 +1069,7 @@ static void recalc_rdbase_compressed(void) {
         {
             uint8_t reg = bank_reg_for_slot(1);
             if (reg & 0x80u) {
-                uint8_t *p = g_ram + ((uint32_t)(reg & (TI84_RAM_PAGES - 1u)) << 14);
+                uint8_t *p = ram_page(reg);
                 g_rdbase[1] = p;
                 g_wrbase[1] = p;
             } else {
@@ -1082,7 +1080,7 @@ static void recalc_rdbase_compressed(void) {
         {
             uint8_t reg = bank_reg_for_slot(2);
             if (reg & 0x80u) {
-                uint8_t *p = g_ram + ((uint32_t)(reg & (TI84_RAM_PAGES - 1u)) << 14);
+                uint8_t *p = ram_page(reg);
                 g_rdbase[2] = p;
                 g_wrbase[2] = p;
             } else {
@@ -1091,13 +1089,13 @@ static void recalc_rdbase_compressed(void) {
             }
         }
         if (!g_mem_mode) {
-            uint8_t *p = g_ram + ((uint32_t)(g_bank_c_sel & (TI84_RAM_PAGES - 1u)) << 14);
+            uint8_t *p = ram_page(g_bank_c_sel);
             g_rdbase[3] = p;
             g_wrbase[3] = p;
         } else {
             uint8_t reg = bank_reg_for_slot(3);
             if (reg & 0x80u) {
-                uint8_t *p = g_ram + ((uint32_t)(reg & (TI84_RAM_PAGES - 1u)) << 14);
+                uint8_t *p = ram_page(reg);
                 g_rdbase[3] = p;
                 g_wrbase[3] = p;
             } else {
@@ -1137,7 +1135,6 @@ static void update_split(void) {
     }
 #endif
 }
-uint8_t fast_slow(uint16_t addr) { return mem_read(addr); }
 
 static void recalc_rdbase(void) {
 #if TI84_ROM_COMPRESSED
@@ -1148,14 +1145,8 @@ static void recalc_rdbase(void) {
     g_wrbase[0] = NULL;
     set_slot_base(1, bank_reg_for_slot(1));
     set_slot_base(2, bank_reg_for_slot(2));
-    if (!g_mem_mode) {
-        /* slot 3 is ALWAYS RAM (bank C / port 5) in mode 0; bit-7 rule N/A. */
-        uint8_t *p = g_ram + ((uint32_t)(g_bank_c_sel & (TI84_RAM_PAGES - 1u)) << 14);
-        g_rdbase[3] = p;
-        g_wrbase[3] = p;
-    } else {
-        set_slot_base(3, bank_reg_for_slot(3));
-    }
+    /* Bank C is always RAM in mode zero. */
+    set_slot_base(3,g_mem_mode?g_bank_b_sel:(g_bank_c_sel|0x80u));
 #endif
     update_split();
     for (unsigned i = 0; i < 4; ++i) {
@@ -1177,8 +1168,6 @@ void mem_refresh_map(void) {
     recalc_rdbase();
 }
 
-/* Slow read fallback: only reached when a slot's read base is NULL, i.e. a flash
- * page that straddles an AppVar chunk boundary. */
 /* CSE NOR byte programming and the two small journal sectors.
  * The only erase command supported is guest-initiated sector erase
  * in the journal areas or the blank top app sector. No chip erase. */
@@ -1274,20 +1263,11 @@ void mem_flash_write(uint16_t addr,uint8_t value){
     g_map_gen++;
 }
 uint8_t mem_read_slow(uint16_t addr) {
-    if (addr < 0x4000) {
-        return flash_byte(addr);
-    }
-    if (addr < 0x8000) {
-        return mapped_read(1,bank_reg_for_slot(1), (uint16_t)(addr - 0x4000));
-    }
-    if (addr < 0xC000) {
-        return mapped_read(2,bank_reg_for_slot(2), (uint16_t)(addr - 0x8000));
-    }
-    if (!g_mem_mode) {
-        return ram_phys_read(((uint32_t)(g_bank_c_sel & (TI84_RAM_PAGES - 1u)) << 14)
-                             | (uint16_t)(addr - 0xC000));
-    }
-    return mapped_read(3,bank_reg_for_slot(3), (uint16_t)(addr - 0xC000));
+    unsigned slot=addr>>14;
+    if(!slot)return flash_byte(addr);
+    uint8_t reg=bank_reg_for_slot(slot);
+    if(slot==3 && !g_mem_mode)reg|=0x80u;
+    return mapped_read(slot,reg,addr&0x3fffu);
 }
 
 uint32_t g_port_reads[256]; /* Port 11h is also counted by the native LCD path. */
@@ -1569,7 +1549,7 @@ void mem_out(uint16_t port, uint8_t val) {
             g_bank_b_sel=val;
             if(!g_mem_mode && (old&0x80u) && (val&0x80u)){
                 if((old^val)&(TI84_RAM_PAGES-1u)){
-                    uint8_t *p=g_ram+((uint32_t)(val&(TI84_RAM_PAGES-1u))<<14);
+                    uint8_t *p=ram_page(val);
                     g_rdbase[2]=g_wrbase[2]=p;
                     fast_read_bias[2]=fast_write_bias[2]=(uintptr_t)p-0x8000u;
                     fetch_dirty=1;g_map_gen++;
