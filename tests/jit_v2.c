@@ -20,6 +20,9 @@ enum { G=0xd40c00, SP=0xd40f00, STOP=0xd40f80, ENTRY=0xd41000, SRC=0xd42000 };
 static unsigned frame,fast,rdb,wrb,rb,wb,dirty,core;
 static unsigned mode,begin,end,dst,active,id,short_count,short_prefix,long_prefix;
 static unsigned heads,starts;
+/* In --device mode invoke the compiled CE functions using the CEdev ABI.
+ * No desktop-generated machine code is injected on this path. */
+static unsigned device,reset_pc,sample,pool,done_pc,stage,room,change;
 static uint64_t start,first,last;
 static uint64_t now(void){return cpu.baseCycles+cpu.cycles;}
 static void fail(const char *why){
@@ -57,6 +60,7 @@ static void next_case(void){
         mapped=dst;
     }
     static unsigned top;
+    if(device && (bytes || mutation>1))fail("unexpected native input");
     if(mutation==5){
         /* Resume without reloading guest registers, code or data. */
         mem_poke_byte(G+27,top|(mem_peek_byte(G+27)&127));
@@ -64,7 +68,7 @@ static void next_case(void){
     }else{
         put(G,52);
         top=mem_peek_byte(G+27)&128;
-        put(dst+0x1900,n);
+        put((device?SRC:dst)+0x1900,n);
         put(ENTRY,bytes);
         put(SRC+0x200,512);
         for(unsigned i=0;i<514;i++){
@@ -72,7 +76,7 @@ static void next_case(void){
             mem_poke_byte(0xd561ff+i,0xa5);
         }
     }
-    if(mutation==1)mem_poke_byte(dst+0x1900+n-1,0);
+    if(!device && mutation==1)mem_poke_byte(dst+0x1900+n-1,0);
     if(mutation==2)word(wrb+9,0);
     if(mutation==3)word(rdb+9,0);
     if(mutation==4)word(rdb+6,0);
@@ -82,7 +86,8 @@ static void next_case(void){
     cpu.registers.IY=0x654321;
     cpu.registers.MBASE=0xd2;
     cpu.IEF1=cpu.IEF2=cpu.IEF_wait=false;
-    cpu_flush(mode?ENTRY:fast,true);  /* Only enter from ADL. The block switches itself. */
+    stage=0;room=budget;change=mutation;
+    cpu_flush(device?reset_pc:mode?ENTRY:fast,true);  /* Only enter from ADL. The block switches itself. */
     first=last=heads=starts=short_count=short_prefix=long_prefix=0;
     start=now();
 }
@@ -108,7 +113,30 @@ void v2_observe(void){
     }
     if(now()-start>2000000 || cpu.NMI)fail("timeout or NMI");
     if(pc==STOP && !cpu.SUFFIX && !cpu.PREFIX){
+        if(device && stage<2){
+            word(SP,STOP);word(SP+3,G);
+            cpu.registers.SPL=SP;
+            if(stage++==0){
+                word(SP+6,room);
+                cpu_flush(sample,true);
+            }else{
+                if(change)mem_poke_byte(SRC+0x1901,0xab);
+                word(SP+6,-room);
+                cpu.registers.IX=0x345678;
+                cpu.registers.IY=0x654321;
+                cpu_flush(fast,true);start=now();
+            }
+            return;
+        }
         result();next_case();return;
+    }
+    if(device){
+        if(stage!=2)return;
+        if(pc==pool)heads++;
+        if(pc==done_pc)starts++;
+        if(!cpu.ADL)short_count++;
+        if(pc>=pool && pc<pool+320 && cpu.SUFFIX && !cpu.L)short_prefix++;
+        return;
     }
     if(!mode)return;
     if(pc<ENTRY || pc>=SRC)fail("escaped native block");
@@ -125,7 +153,8 @@ void v2_observe(void){
     if(pc==end && !cpu.PREFIX && !cpu.SUFFIX)last=now();
 }
 int main(int argc,char **argv){
-    if(argc!=3 || emu_load(EMU_DATA_IMAGE,argv[1])!=EMU_STATE_VALID)return 2;
+    device=argc==4 && !strcmp(argv[3],"--device");
+    if(argc!=3+(int)device || emu_load(EMU_DATA_IMAGE,argv[1])!=EMU_STATE_VALID)return 2;
     FILE *f=fopen(argv[2],"r");
     if(!f)return 3;
     char line[512],key[256];
@@ -140,9 +169,14 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_fast_write_bias"))wb=v;
         if(!strcmp(key,"_fetch_dirty"))dirty=v;
         if(!strcmp(key,"_g_emu_core"))core=v;
+        if(!strcmp(key,"_jit_reset"))reset_pc=v;
+        if(!strcmp(key,"_jit_sample"))sample=v;
+        if(!strcmp(key,"_v2_pool"))pool=v;
+        if(!strcmp(key,"_jit_done"))done_pc=v;
     }
     fclose(f);
     if(!frame || !fast || !rdb || !wrb || !rb || !wb || !dirty || !core)return 4;
+    if(device && (!reset_pc || !sample || !pool || !done_pc))return 6;
     emu_set_run_rate(1000);
     emu_keypad_event(6,0,true);
     emu_run(50);

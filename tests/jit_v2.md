@@ -1,5 +1,7 @@
 # TI8XEMU - jit-v2 native loop experiment
 
+This first section records the original desktop experiment. See [CE-side backend](#ce-side-backend) below for the on-calculator build.
+
 The desktop compiler emits eZ80 machine code for guarded Z80 loops. The headless CEmu test calls those blocks using the fixed dispatcher's stack convention and measures execution on the simulated CE. The launcher and its default core are unchanged.
 
 ## What to use
@@ -66,3 +68,29 @@ The runner patches a temporary copy of cpu.c at the opcode fetch site and discar
 - `tools/jit_v2.py` contains the compiler and budget planner. `tests/jit_v2.c` drives CEmu and `tests/run_v2.py` generates, verifies and times the fixtures.
 - `cycles` is the median CE cycle count from the prefetched entry instruction to the return sentinel. Both paths use that boundary. The fixed core warms its page mappings before timing. `body_cycles` isolates the native loop from the first body instruction until the first instruction after it. Fixed has no separately timed native body.
 - `full_MHz` and `body_MHz` use 48 times guest T-states divided by the respective CE cycle count. `starts` counts body instruction starts excluding separate prefixes, `short_mode` counts starts in Z80 mode, and `sis` and `lil` count body suffixes. `partial` distinguishes early returns from completed loops. `bytes` includes the entire generated block.
+
+## CE-side backend
+
+The opt-in backend lives in `src/jit_v2.c`. On Windows with CEdev and Python installed, build from the project root in PowerShell.
+
+```powershell
+$env:JIT_V2 = '1'
+$env:HOST_PROFILE = '1'
+./build.ps1
+```
+
+Start with Fixed as the control. In this build the existing eZ80 + JIT menu choice runs v2. A fresh rebuild without the JIT_V2 environment variable restores the previous backend. Do a full rebuild on every switch. The compiled program has a fixed core and one translator at a time.
+
+### Execution model
+
+The CE samples the guest PC between dispatches and translates selected sequences in its own RAM. Each of 16 slots has 320 bytes, including a five-byte local miss stub. An opcode can have one active entry at a time. Refreshing the code table removes the previous gate before writing a replacement. PC, mapped fetch, mutable code, data pages and cycle budget are checked as applicable. On a miss the original handler receives the consumed PC and fetch pointer. The normal dispatcher still accounts for the guest R register and elapsed time.
+
+- Counted register loops use ADL for byte operations and 16-bit results with dead carry. For live carry the heuristic uses .SIS through 30 width-sensitive operations and short mode above that. This includes extra margin over the desktop experiment for checking the host interrupt state. The short path checks LD A,I before switching and declines when host interrupts are enabled. It saves MB, runs a bounded body without host calls or stack accesses, then restores ADL and MB.
+- A counted read/XOR/store loop can map HL and DE to full host pointers once when the guest pages and ranges are safe. Repeated sprite writes reuse the existing guarded stride kernel. Several additional templates cover RAM flag edits, subtract-and-branch and decrement-and-branch. Selected low-page CALL targets can use the existing leaf stubs.
+- B=0 represents 256 iterations. Shorter deadlines can select a prefix of up to 16 taken branches. The partial path keeps the PC on the loop and writes back the remaining B. A later tighter deadline can fall back. The normal scheduler retains control over interrupts, I/O and unsupported instructions.
+
+### Regression checks
+
+Run the Python command in Reproduce with an image and map made from the **same v2 executable**. When the map exports `_v2_pool`, the harness also calls the CE's own jit_reset, jit_sample and fast_dispatch with synthetic guest code. It observes the CPU mode and verifies the state and RAM against the independent reference. The self-modification cases change a byte inside a published block to force the fallback. The original desktop experiment remains a separate test and its CSV describes desktop-generated kernels only.
+
+The hot loops are deliberately restricted. An observed sample is not guaranteed to be a useful translation. Cache lookups, compilation, missed guards, device emulation and the display all compete with the guest for CE cycles. The microbenchmark rates above do not predict end-to-end MHz.

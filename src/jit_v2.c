@@ -1,0 +1,374 @@
+/* Experimental CE-side native compiler. The fixed dispatcher hands us
+ * HL = mapped fetch, BC = PC + 1, IX = guest, IY = negative budget,
+ * after the table's EXX. Only allow-listed instructions enter short mode.
+ * No host stack references, calls or guest branches occur in short mode. */
+#if JIT && JIT_V2
+#include "mem.h"
+#include "z80.h"
+#include <string.h>
+
+extern uint8_t *jit_ops[256];
+extern uint8_t jit_next[],jit_done[],jit_stride[],jit_enter[],jit_leave[],jit_short_de[],jit_lea[];
+extern uint8_t g_flash_unlocked;
+/* The existing CALL stubs have separate immediate operands. */
+extern uint8_t jit_target[],jit_bit_tag[],jit_bit_hi[],jit_bit_offset[],jit_bit_index[],jit_bit_mask[];
+uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
+unsigned jit_leaf_cost;
+int jit_leaf_delta;
+
+enum { SLOTS=16, SIZE=320 };
+enum { ADL, SIS, SHORT };
+typedef struct {
+    uint8_t *original;
+    uint8_t op;
+} Slot;
+static Slot slots[SLOTS];
+uint8_t v2_pool[SLOTS][SIZE];
+static uint8_t hand,used,phase;
+static uint8_t *p,*miss,*original,*limit;
+static bool overflow;
+static const uint8_t *last[64];
+static uint8_t score[64];
+
+void jit_reset(void){
+    while(used){
+        Slot *s=&slots[--used];
+        jit_ops[s->op]=s->original;
+    }
+    memset(score,0,sizeof score);
+    jit_leaf_kind=0;jit_target[1]=0;
+    jit_bit_hi[1]=0xff;jit_bit_tag[1]=0;
+    hand=phase=0;
+}
+
+/* The unpublished tail holds a local rollback stub. Reject oversize
+ * translations without ever writing beyond the slot. */
+static void byte(unsigned x){
+    if(p>=limit){overflow=true;return;}
+    *p++=x;
+}
+static void literal(unsigned x){
+    if(limit-p<3){overflow=true;return;}
+    memcpy(p,&x,3);p+=3;
+}
+static void op(unsigned a,unsigned x){byte(a);literal(x);}
+static void jump(uint8_t a,const void *target){op(a,(uintptr_t)target);}
+static void seq(const uint8_t *s,unsigned n){
+    if(n>(unsigned)(limit-p)){overflow=true;return;}
+    memcpy(p,s,n);p+=n;
+}
+#define BYTES(...) do{static const uint8_t b_[]={__VA_ARGS__};seq(b_,sizeof b_);}while(0)
+static void guard(unsigned a,unsigned value){
+    op(0x2a,a);op(0x11,value);
+    BYTES(0xb7,0xed,0x52);jump(0xc2,miss);
+}
+static void expect(uint8_t offset,uint8_t value){
+    BYTES(0xdd,0x7e);byte(offset);byte(0xfe);byte(value);jump(0xc2,miss);
+}
+static void reserve(unsigned ticks){
+    seq(jit_lea,3);op(0x11,ticks-1);byte(0x19);jump(0xda,miss);
+}
+static void retire(uint16_t pc,unsigned refresh,unsigned ticks){
+    op(1,pc);
+    BYTES(0xdd,0x7e,27,0xc6);byte(refresh);BYTES(0xdd,0x77,27);
+    op(0x11,ticks);BYTES(0xfd,0x19);
+    jump(0xda,jit_done);jump(0xc3,jit_next);
+}
+static void mapped(unsigned page,const uint8_t *base,bool write){
+    guard((uintptr_t)&g_rdbase[page],(uintptr_t)base);
+    if(write)guard((uintptr_t)&g_wrbase[page],(uintptr_t)base);
+}
+static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
+
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP };
+typedef struct {
+    enum Kind kind;
+    unsigned len,step;
+    uint8_t width,carry;
+} Plan;
+
+static bool decode(Plan *v,const uint8_t *s,unsigned page){
+    if(page==3 && s[0]==0x79 && (s[1]==0xae || s[1]==0xb6) &&
+       s[2]==0x77 && s[3]==0x19 && s[4]==0x10 && s[5]==0xfa){
+        v->kind=STRIDE;v->len=6;return true;
+    }
+    if(*s==0x7e && s[1]==0x36 && s[3]==0xfd && s[4]==0xcb &&
+       (s[6]&0x87)==0x86 && page<2 && g_wrbase[2] && g_wrbase[2]==g_rdbase[2]){
+        v->kind=CLEAR_BIT;v->len=7;return true;
+    }
+    if(*s==0xeb && s[1]==0x21 && s[4]==0xb7 && s[5]==0xed && s[6]==0x52 &&
+       (s[7]==0xda || s[7]==0xd2)){
+        v->kind=SUB_JP;v->len=10;return true;
+    }
+    if(*s==0x1b && s[1]==0xeb && s[2]==0x35 && s[3]==0xf2 &&
+       g_wrbase[2] && g_wrbase[2]==g_rdbase[2] && page<2){
+        v->kind=DEC_SWAP;v->len=6;return true;
+    }
+    static const uint8_t stream[]={0x7e,0xa9,0x12,0x23,0x13,0x10,0xf9};
+    if(*s==0x7e && !memcmp(s,stream,sizeof stream)){
+        v->kind=STREAM;v->len=7;v->step=43;return true;
+    }
+    /* Incoming F is dead. The final byte ALU defines all flags including
+     * guest X/Y. ADC is admitted only immediately after ADD HL,DE. */
+    v->kind=LOOP;v->step=13;v->width=v->carry=0;
+    bool flags=false;
+    for(unsigned n=0;n<=12;n++){
+        uint8_t a=s[n];
+        if(a==0x10){
+            v->len=n+2;
+            return flags && s[n+1]==(uint8_t)(-n-2);
+        }
+        flags=false;
+        switch(a){
+        case 0x19: v->step+=11;v->width++;break;
+        case 0x13: case 0x23:v->step+=6;v->width++;break;
+        case 0x7c:v->step+=4;break;
+        case 0x89:
+            if(!n || s[n-1]!=0x19)return false;
+            v->carry=1;
+            /* fall through */
+        case 0x81:case 0x82:case 0x83:case 0x85:case 0x91:
+        case 0xa9:case 0xaa:case 0xab:case 0xac:case 0xad:
+            flags=true;v->step+=4;break;
+        default:return false;
+        }
+    }
+    return false;
+}
+
+/* Translate the observed trip count or a reusable taken prefix. Keep
+ * pointers live across the entire burst. The stored B is authoritative. */
+static bool counted(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
+    unsigned n=c->b?c->b:256;
+    bool partial=n*v->step-5>room;
+    if(partial){
+        n=room/v->step;
+        if(!n)return false;
+        if(n>16)n=16;
+    }
+    unsigned ticks=n*v->step-(partial?0:5);
+    if(partial){
+        BYTES(0xdd,0x7e,6,0x3d,0xfe);byte(n);jump(0xda,miss);
+    }else expect(6,n);
+    reserve(ticks);
+    unsigned mode=ADL;
+    if(v->kind==LOOP && v->carry){
+        /* A short prefix costs four CE cycles in the RAM fixture.
+         * Include LD A,I and the interrupt guard in the switch cost. */
+        mode=n*v->width>30 ? SHORT : SIS;
+        if(mode==SHORT){
+            /* LD A,I reports the host interrupt state in P/V. Decline
+             * the switch when a host IRQ could enter the short stack. */
+            BYTES(0xed,0x57);jump(0xea,miss);
+        }
+    }
+    if(v->kind==STREAM){
+        const uint8_t *src=g_rdbase[2],*dst=g_wrbase[3];
+        if(!src || !dst || dst==src || dst!=g_rdbase[3] || pc>=0xc000 ||
+           c->h<0x80 || c->h>=0xbf || c->d<0xc0 || c->d==0xff)return false;
+        expect(10,c->h);expect(8,c->d);
+        mapped(2,src,false);mapped(3,dst,true);
+        byte(0xe1);
+        /* Add the guest low bytes to mapped 24-bit page origins. */
+        op(0x11,0);op(0x21,(uintptr_t)dst+((unsigned)(c->d-0xc0)<<8));
+        BYTES(0xdd,0x5e,9,0x19,0xe5);
+        op(0x21,(uintptr_t)src+((unsigned)(c->h-0x80)<<8));
+        BYTES(0xdd,0x5e,11,0x19,0xd1,0xdd,0x4e,7,0xdd,0x7e,4);
+    }else{
+        byte(0xe1);
+        if(mode==SHORT){
+            BYTES(0xed,0x6e,0xf5,0x3e);byte((uintptr_t)p>>16);BYTES(0xed,0x6d);
+        }
+        /* jit_enter is a load template ending at jit_leave, not a
+         * subroutine. Copy C,DE,HL,A, omitting the guest B load. */
+        seq(jit_enter+3,18);
+    }
+    unsigned u=n%8==0?8:n%4==0?4:1;
+    bool straight=n==u;
+    if(!straight){byte(6);byte(n/u);}
+    if(mode==SHORT){
+        BYTES(0x40,0xc3);
+        unsigned target=(uintptr_t)p+2;byte(target);byte(target>>8);
+    }
+    uint8_t *head=p;
+    for(unsigned repeat=0;repeat<u;repeat++)
+        for(unsigned i=0;i<v->len-2;i++){
+            uint8_t a=s[i];
+            if(mode==SIS && (a==0x19 || a==0x13 || a==0x23))byte(0x40);
+            byte(a);
+        }
+    if(!straight){
+        if(p-head>126)return false;
+        byte(0x10);byte(head-p-1);
+    }
+    if(mode==SHORT){
+        BYTES(0x5b,0xc3);literal((uintptr_t)p+3);
+    }
+    if(v->kind==STREAM){
+        jump(0xcd,jit_leave+18); /* store A and logic flags */
+        for(unsigned off=8;off<=10;off+=2){
+            op(0x11,n);op(0x21,0);
+            BYTES(0xdd,0x66);byte(off);BYTES(0xdd,0x6e);byte(off+1);
+            BYTES(0x19,0xdd,0x74);byte(off);BYTES(0xdd,0x75);byte(off+1);
+        }
+    }else{
+        jump(0xcd,jit_leave+3); /* B is committed separately */
+        if(mode==SHORT)BYTES(0xf1,0xed,0x6d);
+    }
+    if(partial){
+        BYTES(0xdd,0x7e,6,0xd6);byte(n);BYTES(0xdd,0x77,6);
+    }else BYTES(0xdd,0x36,6,0);
+    retire(partial?pc:pc+v->len,n*(v->len-1),ticks);
+    return true;
+}
+
+static void conditional(uint8_t op,uint16_t taken,uint16_t next,unsigned r,unsigned t,unsigned f){
+    byte(op);uint8_t *addr=p;literal(0);
+    retire(next,r,f);
+    if(!overflow){unsigned x=(uintptr_t)p;memcpy(addr,&x,3);}
+    retire(taken,r,t);
+}
+
+static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
+    switch(v->kind){
+    case STRIDE:
+        /* Existing mapped kernel handles both full and partial budgets. */
+        BYTES(0xe1,0x3e);byte(s[1]);jump(0xc3,jit_stride);return true;
+    case CLEAR_BIT:{
+        /* LD A,(HL) / LD (HL),n / RES or SET bit,(IY+d).
+         * The caller can sample slightly ahead of the code, so specialize
+         * IY but compute the current HL and verify its bank on every hit. */
+        uint16_t addr=c->iy+(int8_t)s[5];
+        if((addr>>14)!=2)return false;
+        reserve(40);mapped(2,g_wrbase[2],true);
+        expect(22,c->iy);expect(23,c->iy>>8);
+        BYTES(0xdd,0x7e,10,0xe6,0xc0,0xfe,0x80);jump(0xc2,miss);
+        byte(0xe1);op(0x11,0);BYTES(0xdd,0x56,10,0xdd,0x5e,11);
+        op(0x21,(uintptr_t)g_wrbase[2]-0x8000);
+        BYTES(0x19,0x7e,0xdd,0x77,4,0x36);byte(s[2]);
+        jump(0x21,g_wrbase[2]+(addr&16383));byte(0xcb);byte(s[6]);
+        BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
+        retire(pc+7,4,40);return true;
+    }
+    case SUB_JP:
+        /* EX DE,HL / LD HL,nn / OR A / SBC HL,DE / JP C or NC,nn.
+         * The fixed short subtract helper reconstructs the word flags. */
+        reserve(43);byte(0xe1);
+        BYTES(0xdd,0x56,10,0xdd,0x5e,11,0xdd,0x7e,4,0xb7);
+        op(0x21,word(s+2));jump(0xcd,jit_short_de);
+        BYTES(0xdd,0xcb,5,0x46);
+        conditional(s[7]==0xda?0xc2:0xca,word(s+8),pc+10,6,43,43);return true;
+    case DEC_SWAP:
+        /* DEC DE / EX DE,HL / DEC (HL) / JP P,nn. */
+        reserve(31);mapped(2,g_rdbase[2],true);
+        BYTES(0xdd,0x7e,8,0xd6,0x81,0xfe,0x3f);jump(0xd2,miss);
+        byte(0xe1);op(0x11,0);
+        BYTES(0xdd,0x56,8,0xdd,0x5e,9,0x1b,
+              0xdd,0x66,10,0xdd,0x6e,11,0xdd,0x72,10,0xdd,0x73,11,
+              0xdd,0x74,8,0xdd,0x75,9);
+        op(0x21,(uintptr_t)g_wrbase[2]-0x8000);
+        /* DEC keeps C. Recover the undocumented bits from the result. */
+        BYTES(0x19,0xdd,0x7e,5,0x1f,0x35,0x7e,0xf5,0xd1,0xab,0xe6,0x28,0xab,0xdd,0x77,5);
+        conditional(0xf2,word(s+4),pc+6,4,31,31);return true;
+    default:return counted(v,s,pc,c,room);
+    }
+}
+
+static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
+    unsigned i=0;
+    for(;i<used;i++)if(slots[i].op==*s)break;
+    if(i==SLOTS)i=hand;
+    Slot *slot=&slots[i];
+    /* One gate per opcode. Remove the old gate before reusing its bytes.
+     * Emission runs synchronously, only outside fast_dispatch. */
+    if(i<used)jit_ops[slot->op]=slot->original;
+    original=jit_ops[*s]+1;
+    uint8_t *base=v2_pool[i];
+    p=base;limit=miss=base+SIZE-5;overflow=false;
+    if(((uintptr_t)base>>16)!=((uintptr_t)(base+SIZE-1)>>16))return;
+    miss[0]=0xe1;miss[1]=0xc3;memcpy(miss+2,&original,3);
+    BYTES(0xd9,0x79,0xfe);byte(pc+1);jump(0xc2,original);
+    BYTES(0x78,0xfe);byte((pc+1)>>8);jump(0xc2,original);
+    byte(0xe5);
+    if(pc>=0x4000){
+        jump(0x11,s);BYTES(0xb7,0xed,0x52);jump(0xc2,miss);
+    }
+    if(g_wrbase[pc>>14] || model==MCSE){
+        /* Check every mutable byte on entry, including branch operands.
+         * Overlap the last compare to stay within the guest block. */
+        for(unsigned j=0;j<v->len;j+=3){
+            unsigned k=j+3>v->len?v->len-3:j;
+            unsigned value;memcpy(&value,s+k,3);
+            guard((uintptr_t)(s+k),value);
+        }
+    }
+    if(!translate(v,s,pc,c,room) || overflow)return;
+    slot->op=*s;slot->original=original-1;
+    if(i==used)used++;
+    hand=(i+1)%SLOTS;
+    jit_ops[*s]=base;
+}
+
+/* A sampled CALL can share a low-page leaf across all its callers.
+ * The fixed assembly checks SP, write mapping and the remaining time
+ * before entering. Flash unlock and model changes flush these gates. */
+static void learn_low(uint16_t address){
+    if(address<16 || address>0x3fe0 || !g_rdbase[0] || g_wrbase[0])return;
+    const uint8_t *t=g_rdbase[0]+address;
+    if((*t&0xdf)==0xdd && t[1]==0xcb && (t[3]&0xc7)==0x46 && t[4]==0xc9){
+        jit_bit_index[2]=*t==0xdd?20:22;
+        jit_bit_offset[1]=t[2];jit_bit_mask[1]=1<<((t[3]>>3)&7);
+        jit_bit_hi[1]=address>>8;jit_bit_tag[1]=address;
+    }else if((*t&0xc7)==3 && *t<0x30){
+        unsigned n=1;
+        while(n<16 && t[n]==*t)n++;
+        if(n<3 || t[n]!=0xc9)return;
+        jit_leaf_hi=address>>8;jit_leaf_kind=(*t>>4)+1;
+        jit_leaf_cost=27+6*n;jit_leaf_r=n+2;
+        jit_leaf_delta=(*t&8)?-(int)n:(int)n;
+        jit_target[1]=address;
+    }
+}
+
+void jit_sample(const Z80 *c,int slice){
+    if(slice<=0 || (model==MCSE && g_flash_unlocked))return;
+    if(phase++&3)return;
+    uint16_t pc=c->pc;
+    unsigned page=pc>>14,off=pc&16383;
+    const uint8_t *base=g_rdbase[page];
+    if(!base || off<16 || off>16384-20 || (page>=2 && g_wrbase[page]!=base))return;
+    const uint8_t *s=base+off;
+    if(*s==0xcd){learn_low(word(s+1));return;}
+    if(page==0 && *s==0xfd && s[1]==0xcb && s[4]==0xc9){learn_low(pc);return;}
+    if(page==0 && (*s==0x2b || *s==0x23)){
+        while(off>16 && c->pc-pc<15 && s[-1]==*s){s--;pc--;off--;}
+        learn_low(pc);return;
+    }
+    unsigned back=0;
+    if(*s==0x10){
+        int n=-2-(int8_t)s[1];
+        if(n<1 || n>12)return;
+        back=n;
+    }else if(page==3 && (*s==0xae || *s==0xb6 || *s==0x77 || *s==0x19)){
+        unsigned delta=*s==0x19?3:*s==0x77?2:1;
+        if(s[-(int)delta]==0x79)back=delta;
+    }else if(*s==0x36 && s[-1]==0x7e)back=1;
+    else if(*s==0xfd && s[-3]==0x7e)back=3;
+    else if(*s==0xfb && s[-7]==0x7e)back=7;
+    else if(*s==0x21 && s[4]==0x7e && s[3]==0xf3){pc+=4;s+=4;}
+    else if(*s==0x21 && s[-1]==0xeb)back=1;
+    else if(*s==0xb7 && s[-4]==0xeb)back=4;
+    else if(*s==0xed && s[-5]==0xeb)back=5;
+    else if((*s==0xda || *s==0xd2) && s[-7]==0xeb)back=7;
+    else if(*s==0xeb && s[-1]==0x1b && s[1]==0x35)back=1;
+    else if(*s==0x35 && s[-2]==0x1b)back=2;
+    else if(*s==0xf2 && s[-3]==0x1b)back=3;
+    pc-=back;s-=back;
+    unsigned h=(pc^(pc>>8))&63;
+    if(score[h] && last[h]==s && ++score[h])return;
+    Plan v={0};
+    if(!decode(&v,s,page))return;
+    last[h]=s;score[h]=1;
+    publish(&v,s,pc,c,slice);
+}
+#endif

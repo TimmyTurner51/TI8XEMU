@@ -5,7 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#if JIT
+#if JIT && JIT_V2
+/* Alternative backend in jit_v2.c. */
+#elif JIT
 typedef struct {
     uint16_t offset;
     uint8_t bytes, width:3, cycles:5;

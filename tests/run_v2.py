@@ -185,6 +185,60 @@ def verify(v, line, i):
     return total, body
 
 
+
+def device_checks(runner, image, symbols):
+    """Exercise the actual CE compiler on fresh, partially run and edited loops."""
+    cases = []
+    for name, (body, cost) in CASES.items():
+        guest = body + bytes((16, 254-len(body)))
+        for n in (1, 4, 8, 13, 15, 16, 32, 255, 256):
+            for seed in SEEDS:
+                for partial in (False, True):
+                    if partial and n > 16:
+                        continue
+                    b = n+1 if partial else n
+                    ticks = cost*n - (0 if partial else 5)
+                    state = bytearray(52)
+                    state[:12] = bytes((0, 0x99, 0xd0, 0xff, seed, seed ^ 0x55, b & 255,
+                                        seed ^ 0x85, 0xc2 if body == jit.STREAM else seed, seed,
+                                        0x82 if body == jit.STREAM else (seed*97+13) & 255, 255-seed))
+                    state[27] = seed ^ 0xf9
+                    source = bytes((i*53 + i//101 + seed) & 255 for i in range(512))
+                    expected, dest = reference(name, state, source, n, len(guest))
+                    mode = ("sis" if n <= 15 else "z80") if name == "carry" else "adl"
+                    dst = jit.DEST + (0x10000 if name == "split" else 0)
+                    for edit in range(2 if name == "byte_alu" and not partial else 1):
+                        if edit:
+                            state[8] = state[9]  # XOR D becomes XOR E after publication.
+                            expected, dest = reference(name, state, source, n, len(guest))
+                        line = (f"{len(cases)} 0 0 0 {dst} {ticks} {len(guest)} 0 {edit} "
+                                f"{state.hex()} {guest.hex()} {source.hex()}\n")
+                        cases.append((line, (name, n, seed, partial, edit), mode,
+                                      (expected, source, dest, EMPTY)))
+    proc = subprocess.run([runner, image, symbols, "--device"], text=True, stdout=subprocess.PIPE,
+                          timeout=90, input="".join(case[0] for case in cases))
+    lines = proc.stdout.splitlines()
+    if proc.returncode or len(lines) != len(cases):
+        raise RuntimeError(f"on-device runner returned {proc.returncode} after {len(lines)} calls")
+    counts = dict(adl=0, sis=0, z80=0, fallback=0)
+    for i, ((_, key, mode, checks), line) in enumerate(zip(cases, lines)):
+        fields = line.split()
+        entered, retired, short, sis, _, budget = map(int, fields[3:9])
+        actual = "z80" if short else "sis" if sis else "adl"
+        if (int(fields[0]) != i or entered != (key[1] if key[-1] else 1) or retired != 1-key[-1] or budget or
+                actual != mode):
+            raise ValueError(f"{key}: expected {mode}, got {fields[:9]}")
+        counts["fallback" if key[-1] else mode] += 1
+        for j, (want, value) in enumerate(zip(checks, fields[9:])):
+            got = bytearray.fromhex(value)
+            if j == 0:
+                got[27] = (got[27] & 127) | (want[27] & 128)
+            if got != want:
+                diff = [(k, hex(a), hex(b)) for k, (a, b) in enumerate(zip(got, want)) if a != b]
+                raise ValueError(f"{key}: field {j} (offset, actual, expected) {diff[:6]}")
+    print(f"On-calculator compiler verified {len(cases)} cases: {counts}")
+
+
 def run(core, image, symbols, tmp):
     source = (core / "cpu.c").read_text().replace("if (r->PC == watch_pc) sample_guest();", "")
     marker = "/* fetch opcode */"
@@ -197,6 +251,8 @@ def run(core, image, symbols, tmp):
                     tmp / "cpu.c", core / "libcemucore.a", "-lm", "-o", runner], check=True)
     sy = {k: int(v, 16) for k, v in re.findall(r"^(\S+)\s+= ([0-9a-fA-F]+)\s*$",
                                                 symbols.read_text(), re.M)}
+    if "_v2_pool" in sy:
+        device_checks(runner, image, symbols)
     for bad, n, u in [("8910fd", 1, 1), ("d310fd", 1, 1), ("8110fc", 4, 1), ("1910fd", 8, 1),
                       ("1210fd", 1, 1), ("8110fd", 0, 1), ("8110fd", 7, 8),
                       ("19"*20+"8110e9", 16, 8)]:
