@@ -156,9 +156,19 @@ static void advance_cursor(void) {
     }
 }
 
+#ifdef TI84EMU_CE
+/* Shared with direct OUT and OUTI. Requires an in-range byte column
+ * and includes the cursor step and the full write counter. */
+extern void lcd84_write8(uint8_t data);
+#endif
+
 void lcd84_data(uint8_t data) {
     if (g_word8) {
         if (g_y < FB_COLS) {
+#ifdef TI84EMU_CE
+            lcd84_write8(data);
+            return;
+#else
             unsigned idx = (unsigned)(g_x & 63u) * FB_COLS + g_y;
             if (lcd_gray) {
                 /* A rolling three-write sum changes iff the incoming
@@ -169,6 +179,7 @@ void lcd84_data(uint8_t data) {
             } else if (data!=g_fb[idx]) mark_row(g_x & 63u);
             g_fb[idx] = data;
             g_data_writes++;
+#endif
         }
     } else {
         /* Four six-bit words occupy exactly three bytes. The low two

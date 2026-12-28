@@ -27,6 +27,63 @@ enum { PLANS=512*8, SPANS=12*2*2*8, PROBES=42 };
 static void native_word(unsigned at,unsigned value){
     for(unsigned j=0;j<3;j++)mem_poke_byte(at+j,value>>(8*j));
 }
+/* Single-instruction checks independent of both the C bus and the
+ * native byte writer. Verify all three planes, including unchanged
+ * visible sums that still require a history shift. */
+enum { LCD_CASES=2048 };
+static unsigned lx,ly,lword,lcursor,lwrites,ldirty,lrows,lgray,lenable;
+static void lcd_port_case(unsigned n,unsigned sp,unsigned ram,bool verify){
+    const unsigned planes[]={fb,prev,older};
+    static const unsigned initial[]={0x12345678,255,65535,0xffffff,0xffffffff};
+    unsigned x=(unsigned[]){0,1,62,63}[(n>>1)&3];
+    unsigned y=(unsigned[]){0,1,5,10,11,12,15,31}[(n>>3)&7];
+    unsigned cursor=(n>>6)&3,gray=(n>>8)&1,enabled=(n>>9)&1;
+    unsigned index=x*12+y,count=initial[n%5];
+    bool outi=n&1,visible=y<12;
+    unsigned value=(n&1024)?(gray?0x33:0x11):0x72;
+    if(!verify){
+        mem_poke_byte(model_pc,0);mem_poke_byte(lenable,enabled);
+        mem_poke_byte(lword,1);mem_poke_byte(lgray,gray);
+        mem_poke_byte(lx,x);mem_poke_byte(ly,y);mem_poke_byte(lcursor,cursor);
+        mem_poke_byte(ldirty,0);
+        for(unsigned j=0;j<64;j++)mem_poke_byte(lrows+j,0);
+        for(unsigned k=0;k<3;k++)for(unsigned j=0;j<768;j++)
+            mem_poke_byte(planes[k]+j,0x11*(k+1));
+        native_word(lwrites,count);mem_poke_byte(lwrites+3,count>>24);
+        mem_poke_byte(ram+0x1900,outi?0xed:0xd3);
+        mem_poke_byte(ram+0x1901,outi?0xa3:0x11);
+        mem_poke_byte(ram+0x1aff,value);
+        native_word(g,0xd900);
+        mem_poke_byte(g+4,outi?0x96:value);mem_poke_byte(g+5,0xa5);
+        mem_poke_byte(g+6,2);mem_poke_byte(g+7,17);
+        mem_poke_byte(g+10,0xda);mem_poke_byte(g+11,255);
+        native_word(sp+3,g);native_word(sp+6,outi?-16:-11);
+        return;
+    }
+    bool changed=visible && !(n&1024);
+    unsigned nx=cursor<2?(x+(cursor?1:63))&63:x;
+    unsigned ny=cursor<2?y:cursor==2?(y?y-1:11):(y>=11?0:y+1);
+    if(mem_peek_byte(lx)!=nx || mem_peek_byte(ly)!=ny ||
+       mem_peek_byte(ldirty)!=changed || mem_peek_byte(lcursor)!=cursor ||
+       (mem_peek_long(lwrites)|((unsigned)mem_peek_byte(lwrites+3)<<24))!=count+visible ||
+       mem_peek_short(g)!=0xd902 || cpu.registers.HL ||
+       mem_peek_byte(g+4)!=(outi?0x96:value) || mem_peek_byte(g+5)!=(outi?2:0xa5) ||
+       mem_peek_byte(g+6)!=(outi?1:2) || mem_peek_byte(g+7)!=17 ||
+       mem_peek_byte(g+10)!=(outi?0xdb:0xda) || mem_peek_byte(g+11)!=(outi?0:255)){
+        fprintf(stderr,"LCD register mismatch at case %u\n",n);exit(87);
+    }
+    for(unsigned j=0;j<64;j++)if(mem_peek_byte(lrows+j)!=(j==x && changed)){
+        fprintf(stderr,"LCD dirty row mismatch at case %u row %u\n",n,j);exit(88);
+    }
+    for(unsigned k=0;k<3;k++)for(unsigned j=0;j<768;j++){
+        unsigned want=0x11*(k+1);
+        if(visible && j==index && (!k || gray))want=k?0x11*k:value;
+        if(mem_peek_byte(planes[k]+j)!=want){
+            fprintf(stderr,"LCD mismatch at case %u plane %u offset %u\n",n,k,j);exit(89);
+        }
+    }
+}
+
 static void native_case(void){
     static unsigned row,mask,flags,room,changed;
     static unsigned counter_at,expected,read_value,is_out;
@@ -61,6 +118,8 @@ static void native_case(void){
                 fprintf(stderr,"Port dispatch mismatch at %u, count %u vs %u\n",i-1,count,expected);
                 exit(85);
             }
+        }else if(i>PLANS+SPANS+PROBES+PORT_CASES+SCANS){
+            lcd_port_case(i-PLANS-SPANS-PROBES-PORT_CASES-SCANS-1,stack_top,ram,true);
         }else if(mem_peek_short(decimal_pc)!=expected ||
                  mem_peek_short(decimal_pc+2) || mem_peek_short(decimal_pc+4)){
             fprintf(stderr,"Decimal discovery mismatch at case %u, got %04x expected %04x\n",
@@ -68,7 +127,8 @@ static void native_case(void){
             exit(86);
         }
     }
-    if(i==PLANS+SPANS+PROBES+PORT_CASES+SCANS){
+    if(i==PLANS+SPANS+PROBES+PORT_CASES+SCANS+LCD_CASES){
+        fprintf(stderr,"LCD data cases passed: %u\n",LCD_CASES);
         fprintf(stderr,"Decimal scanner checks passed: %u\n",SCANS);
         fprintf(stderr,"Native checks passed: %u plans, %u LCD spans, %u loop probes, %u port cases\n",
                 PLANS,SPANS,PROBES,PORT_CASES);
@@ -144,6 +204,9 @@ static void native_case(void){
         native_word(counter_at,value);mem_poke_byte(counter_at+3,value>>24);
         expected=value+!is_out;
         native_word(sp+3,g);native_word(sp+6,-11);
+    }else if(i>=PLANS+SPANS+PROBES+PORT_CASES+SCANS){
+        lcd_port_case(i-PLANS-SPANS-PROBES-PORT_CASES-SCANS,sp,ram,false);
+        entry=fast_pc;
     }else{
         unsigned k=i-PLANS-SPANS-PROBES-PORT_CASES;
         unsigned off=k==63?16384-58:0x157;

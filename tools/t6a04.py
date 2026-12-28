@@ -51,32 +51,53 @@ def data_ports(emit):
     for name in ('g_word8','g_dirty','g_row_dirty','g_data_writes','g_last_read',
                  'g_port_reads','lcd_gray'):
         emit('extern _'+name)
-    for read in (True,False):
-        label='t6_read' if read else 't6_write'
-        slow=label+'_slow'
-        emit(label+':','ld a,(_fast_t6a04)','or a','jr z,'+slow,
-             'ld a,(_g_word8)','or a','jr z,'+slow)
-        if not read:
-            emit('ld a,(_lcd_gray)','or a','jr nz,'+slow)
-        emit('ld a,(_g_y)','cp 12','jr nc,'+slow,
-             'ld de,0','ld e,a','ld a,(_g_x)','ld hl,12','ld h,a',
-             'mlt hl','add hl,de','ld de,_g_fb','add hl,de')
-        if read:
-            emit('ld a,(_g_last_read)','ld (ix+4),a','ld a,(hl)','ld (_g_last_read),a',
-                 'ld hl,_g_port_reads+68')
-        else:
-            emit('ld a,(ix+4)','cp (hl)','jr z,t6_count','ld (hl),a',
-                 'ld a,(_g_x)','ld de,0','ld e,a','ld hl,_g_row_dirty','add hl,de',
-                 'ld a,1','ld (hl),a','ld (_g_dirty),a',
-                 't6_count:','ld hl,_g_data_writes')
-        emit('jr t6_increment',slow+':','ld a,$11','jp '+('in_generic' if read else 'out_generic'))
+    # Inline these checks on the frequent IN/OUT paths. On a miss,
+    # L must still hold the guest byte for OUTI's bus fallback.
+    def guard(slow):
+        emit('ld a,(_fast_t6a04)','or a','jr z,'+slow,
+             'ld a,(_g_word8)','or a','jr z,'+slow,
+             'ld a,(_g_y)','cp 12','jr nc,'+slow)
+    def cell():
+        emit('ld a,(_g_x)','ld hl,12','ld h,a','mlt hl',
+             'add hl,de','ld de,_g_fb','add hl,de')
+    emit('t6_read:')
+    guard('t6_read_slow')
+    emit('ld de,0','ld e,a')
+    cell()
+    emit('ld a,(_g_last_read)','ld (ix+4),a','ld a,(hl)',
+         'ld (_g_last_read),a','ld hl,_g_port_reads+68','call t6_increment',
+         'jp done_11','t6_read_slow:','ld a,$11','jp in_generic',
+         't6_write:')
+    guard('t6_write_slow')
+    emit('ld l,(ix+4)','call t6_store','jp done_11',
+         't6_write_slow:','ld a,$11','jp out_generic',
+         # The C fallback checks the mode and column itself. Using
+         # the same writer here keeps the single-file launcher small.
+         'public _lcd84_write8','_lcd84_write8:','ld hl,3','add hl,sp',
+         'ld l,(hl)','ld a,(_g_y)','jr t6_store',
+         't6_put:','ld a,(_fast_t6a04)','or a','ret z',
+         'ld a,(_g_word8)','or a','ret z','ld a,(_g_y)','cp 12','ret nc',
+         # Carry reports success to OUTI. Save the byte in AF' until
+         # the history-mode branch has consumed Z.
+         't6_store:','ld de,0','ld e,a','ld a,l',"ex af,af'")
+    cell()
+    emit('ld a,(_lcd_gray)','or a','jr z,t6_mono',"ex af,af'",
+         # Rotate all three history bytes even if the visible sum
+         # stays equal. Only the outgoing byte determines dirtiness.
+         'ld de,_lcd_older-_g_fb','add hl,de','cp (hl)','push af','push hl',
+         'ld de,_lcd_prev-_lcd_older','add hl,de','ld a,(hl)','pop de','ld (de),a',
+         'ld de,_g_fb-_lcd_prev','ex de,hl','add hl,de','ld a,(hl)','ld (de),a',
+         'pop af','jr t6_commit','t6_mono:',"ex af,af'",'cp (hl)','t6_commit:',
+         'ld (hl),a','jr z,t6_count','ld a,(_g_x)','ld de,0','ld e,a',
+         'ld hl,_g_row_dirty','add hl,de','ld a,1','ld (hl),a','ld (_g_dirty),a',
+         't6_count:','ld hl,_g_data_writes')
     emit('t6_increment:')
     for i in range(3):
         emit('inc (hl)','jr nz,t6_advance','inc hl')
     emit('inc (hl)','t6_advance:','ld a,(_g_cursor)','cp 2','jr nc,t6_column',
          'or a','ld a,(_g_x)','jr z,t6_x_down','inc a','jr t6_x_end',
-         't6_x_down:','dec a','t6_x_end:','and 63','ld (_g_x),a','jp done_11',
+         't6_x_down:','dec a','t6_x_end:','and 63','ld (_g_x),a','scf','ret',
          't6_column:','cp 3','ld a,(_g_y)','jr nz,t6_y_down',
          'inc a','cp 12','jr c,t6_y_end','xor a','jr t6_y_end',
          't6_y_down:','dec a','cp 255','jr nz,t6_y_end','ld a,11',
-         't6_y_end:','ld (_g_y),a','jp done_11')
+         't6_y_end:','ld (_g_y),a','scf','ret')

@@ -485,6 +485,15 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_g_x"))lx=addr;
+        if(!strcmp(sym,"_g_y"))ly=addr;
+        if(!strcmp(sym,"_g_dirty"))ldirty=addr;
+        if(!strcmp(sym,"_g_row_dirty"))lrows=addr;
+        if(!strcmp(sym,"_g_cursor"))lcursor=addr;
+        if(!strcmp(sym,"_g_data_writes"))lwrites=addr;
+        if(!strcmp(sym,"_g_word8"))lword=addr;
+        if(!strcmp(sym,"_lcd_gray"))lgray=addr;
+        if(!strcmp(sym,"_fast_t6a04"))lenable=addr;
         if(!strcmp(sym,"_find_decimal"))scan_pc=addr;
         if(!strcmp(sym,"_decimal_pc"))decimal_pc=addr;
         if(!strcmp(sym,"_g_page_ptr"))page_ptr=addr;
@@ -528,6 +537,7 @@ int main(int argc,char **argv){
     }
     fclose(map);
     if(!next_op_pc || !push_try_pc || !io_send_pc || !chain_add_pc || !chain_pop_pc || !copy_exit_pc || !ldir_pc)return 4;
+    if(!lx || !ly || !ldirty || !lrows || !lcursor || !lwrites || !lword || !lgray || !lenable)return 4;
     if(!scan_pc || !decimal_pc || !page_ptr)return 4;
     if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;
     if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;

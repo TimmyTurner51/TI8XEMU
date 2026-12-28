@@ -133,12 +133,12 @@ def extras(emit, end, load, save, flags):
     # Non-repeating block I/O to the ASIC register file. The device
     # still sees one ordered byte per instruction. Use the bus for reads.
     # Other ports may alter paging, IRQs or start an LCD burst.
-    # OUTI to a monochrome LCD still uses the regular port bus. Keep
-    # the paired pixel path on the CSE and all unknown ports unchanged.
+    # OUTI reads the guest byte once. The T6A04 fast path and bus
+    # fallback both consume L. Keep the CSE on its paired pixel path.
     emit('io_send:', 'ld a,(ix+7)','cp $11','jr nz,io_other',
          'ld a,(_model)','cp 5','jp z,index_back','io_lcd:')
     load(2)
-    emit('call read','ld l,a','jp io_bus',
+    emit('call read','ld l,a','call t6_put','jp c,io_done','jp io_bus',
          'io_other:', 'and $F8','cp $18','jp nz,index_back')
     load(2)
     # Each OUTI shifts a single byte into the selected 32-bit latch.
