@@ -7,10 +7,13 @@
 typedef struct { uint32_t id; uint8_t size, data[41]; } LoopEntry;
 _Static_assert(sizeof(LoopEntry)==46 && offsetof(LoopEntry,data)==5,
                "Update loop probe in native.py");
-LoopEntry loop_cache[64];
+/* Length plus the low ID byte separates all current patterns in 32
+ * slots. Collisions are safe because the probe compares the full ID,
+ * size and live data. Keep the slot formula in sync with native.py. */
+LoopEntry loop_cache[32];
 extern bool loop_diff(const uint8_t *p, unsigned n, uint32_t expected);
 bool loop_cold(const uint8_t *p, unsigned n, uint32_t expected){
-    unsigned slot = (uint8_t)(expected ^ (expected >> 18)) & 63;
+    unsigned slot = (((uint8_t)expected + n) ^ (uint8_t)expected) & 31;
     if(!n || n>sizeof loop_cache[0].data)return true;
     uint32_t h=2166136261UL;
     for(unsigned i=0;i<n;i++)h=(h^p[i])*16777619UL;

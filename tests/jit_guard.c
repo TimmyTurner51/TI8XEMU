@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cemu.h"
+#include "../src/jit_layout.h"
 #include "cpu.h"
 #include "mem.h"
 
@@ -578,8 +579,8 @@ void observe_jit(unsigned pc){
          * Skip preflight, edited operands and all shorter children. */
         unsigned n=checkpoints-BASE_CASES-1;
         if(n/PHASES<32 && n%PHASES==8){
-            bool inside=(pc>=guards && pc<guards+12*128) ||
-                        (pc>=successor && pc<successor+12*136);
+            bool inside=(pc>=guards && pc<guards+JIT_SLOTS*JIT_PARENT_BYTES) ||
+                        (pc>=successor && pc<successor+JIT_SLOTS*JIT_CHILD_BYTES);
             if(inside && !check_start)check_start=cpu.baseCycles+cpu.cycles;
             if(!inside && check_start){
                 guard_cycles+=cpu.baseCycles+cpu.cycles-check_start;
@@ -614,8 +615,8 @@ void observe_jit(unsigned pc){
         if(pc==stride_entry_pc)stride_entries++;
         if(pc==stride_next_pc)stride_iterations++;
         if(pc==drop)drops++;
-        if(pc>=guards && pc<guards+12*128 && (pc-guards)%128==0)parents++;
-        if(pc>=successor && pc<successor+12*136 && (pc-successor)%136==0)children++;
+        if(pc>=guards && pc<guards+JIT_SLOTS*JIT_PARENT_BYTES && (pc-guards)%JIT_PARENT_BYTES==0)parents++;
+        if(pc>=successor && pc<successor+JIT_SLOTS*JIT_CHILD_BYTES && (pc-successor)%JIT_CHILD_BYTES==0)children++;
         return;
     }
     if(pc==checks_pc)retchecks++;

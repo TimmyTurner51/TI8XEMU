@@ -1,6 +1,7 @@
 /* Native block linker. Only fixed eZ80 fragments and typed constants
  * enter the cache. Guest jump targets always stay guest addresses. */
 #include "mem.h"
+#include "jit_layout.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -14,7 +15,7 @@ extern const uint8_t fast_dispatch[];
 extern const Part jit_parts[261];
 extern uint8_t *jit_ops[256];
 extern uint8_t jit_next[],jit_done[],jit_lea[];
-enum { SLOTS=12, BYTES=160, CHILD=128 };
+enum { SLOTS=JIT_SLOTS, BYTES=160, CHILD=128 };
 #if CHAIN
 /* Continuations and their parents are always invalidated together.
  * No persistent pointer can refer to a slot owned by a different PC. */
@@ -22,7 +23,8 @@ uint8_t jit_chain[SLOTS][CHILD];
 /* Low word is the guest PC. Bit 16 records the observed direction.
  * Sample only between dispatches. A remap can drop this hint. */
 #if RAMJIT
-static uint8_t guards[SLOTS][128], successor[SLOTS][136];
+_Static_assert(JIT_MISS<=127, "RAM miss must fit a relative branch");
+static uint8_t guards[SLOTS][JIT_PARENT_BYTES], successor[SLOTS][JIT_CHILD_BYTES];
 #endif
 static unsigned pending;
 static unsigned prediction;
@@ -105,6 +107,13 @@ static __attribute__((noinline)) uint8_t *copy(uint8_t *p,const void *s,unsigned
 static inline uint8_t *branch(uint8_t *p,uint8_t op,const void *target){
     return emit24(p,op,(uintptr_t)target);
 }
+/* Share the encoder for refresh and T-state accounting. The emitted
+ * bytes stay inline at both normal and guarded-return exits. */
+static __attribute__((noinline)) uint8_t *retire(uint8_t *p,unsigned refresh,unsigned ticks){
+    static const uint8_t ep[]={0xd9,0x7a,0xc6,0,0x57,0x0e,0,0xfd,0x09,0xd9};
+    p=copy(p,ep,10);p[-7]=refresh;p[-4]=ticks;
+    return p;
+}
 static __attribute__((noinline)) uint8_t *emit_bit(uint8_t *p,int ctl){
     static const uint8_t bits[]={6,0,2,7};
     *p++=0xdd;*p++=0xcb;*p++=5;
@@ -172,7 +181,7 @@ static void detach(unsigned slot){
  * past the block. One- and two-byte children use exact byte comparisons.
  * Parent mapping and child budget checks both enter with carry clear.
  * Equal SBC results leave it clear for the next group. At most six
- * 12-byte comparisons are needed before the local miss exit at 96. */
+ * 12-byte comparisons precede the local miss exit. See jit_layout.h. */
 static __attribute__((noinline,minsize)) uint8_t *check_code(uint8_t *p,const uint8_t *src,
                                                     unsigned size,uint8_t *miss){
     if(size<3){
@@ -194,9 +203,9 @@ static __attribute__((noinline,minsize)) uint8_t *check_code(uint8_t *p,const ui
 }
 /* Dispatch already checked the initial opcode and physical fetch pointer.
  * A miss restores HL for the original handler before any guest changes. */
-static void ram_check(unsigned slot,const uint8_t *src,unsigned size,
+static __attribute__((noinline)) void ram_check(unsigned slot,const uint8_t *src,unsigned size,
                       uint8_t *next,uint8_t *old){
-    uint8_t *p=guards[slot],*miss=p+96;
+    uint8_t *p=guards[slot],*miss=p+JIT_MISS;
     *p++=0xe5;
     /* For three bytes, including the opcode lets one ADL check
      * replace two individual byte comparisons. */
@@ -362,7 +371,7 @@ typedef struct {
     bool flags,wide;
 } ReturnPlan;
 
-static bool plan_return(ReturnPlan *r,const uint8_t *src,uint16_t pc){
+static __attribute__((noinline)) bool plan_return(ReturnPlan *r,const uint8_t *src,uint16_t pc){
     unsigned bank=pc>>14;
     const uint8_t *s=r->caller=g_rdbase[bank]+(pc&16383);
     bool load=*src==0x3a;
@@ -390,7 +399,7 @@ static bool plan_return(ReturnPlan *r,const uint8_t *src,uint16_t pc){
 /* BC and HL are still the dispatch PC and fetch pointer on every miss.
  * A bank change must miss even if the new caller has the same guest PC.
  * Both pieces share a slot, so eviction never leaves a linked target. */
-static void emit_return(uint8_t *p,uint8_t *edge,uint8_t *miss,
+static __attribute__((noinline)) void emit_return(uint8_t *p,uint8_t *edge,uint8_t *miss,
                         const uint8_t *src,uint16_t pc,const ReturnPlan *r){
     if(pc>=0x4000){
         *p++=0xe5;
@@ -432,8 +441,7 @@ static void emit_return(uint8_t *p,uint8_t *edge,uint8_t *miss,
     else p=copy(p,jit_leave,21);
     uint16_t next=pc+r->suffix+2*r->wide+(direct?(ctl<4?2:3):0);
     p=ld_bc(p,next);
-    static const uint8_t ep[]={0xd9,0x7a,0xc6,0,0x57,0x0e,0,0xfd,0x09,0xd9};
-    p=copy(p,ep,10);p[-7]=r->refresh;p[-4]=r->ticks;
+    p=retire(p,r->refresh,r->ticks);
     if(direct){
         uint16_t dest=ctl<4?next+(int8_t)s[1]:s[1]|((uint16_t)s[2]<<8);
         p=ld_de(p,dest);
@@ -444,7 +452,62 @@ static void emit_return(uint8_t *p,uint8_t *edge,uint8_t *miss,
     }
 }
 #endif
-static void link_block(uint16_t start,const uint8_t *src,uint16_t resume){
+/* The entry is EXX followed by two seven-byte PC checks. redirect()
+ * patches the two miss targets when a sibling leaves the cache. */
+enum { ENTRY_BYTES=15 };
+static __attribute__((noinline)) unsigned claim_block(uint16_t start,const uint8_t *src,unsigned length){
+    unsigned hash=bucket(start),slot=jit_index,op=*src;
+    /* Select by address first. CLOCK resolves pool pressure only.
+     * If the directory collided, recycle exactly the displaced slot. */
+    if(owner[hash]){
+        slot=owner[hash]-1;
+        /* Do not immediately evict a fresh directory replacement
+         * when it occupied the current CLOCK hand. */
+        if(jit_count==SLOTS && jit_index==slot)
+            jit_index=(slot+1==SLOTS)?0:slot+1;
+    }
+    else{
+        if(jit_count==SLOTS){
+            while(recent[slot]){
+                recent[slot]=0;
+                slot=(slot+1==SLOTS)?0:slot+1;
+            }
+        }
+        jit_index=(slot+1==SLOTS)?0:slot+1;
+    }
+    if(slot<jit_count)detach(slot);
+    else jit_count++;
+    uint8_t *miss=jit_ops[op],*old=miss;
+    if((uintptr_t)miss>=(uintptr_t)jit_pool &&
+       (uintptr_t)miss<(uintptr_t)jit_pool+sizeof jit_pool){
+        for(unsigned j=0;j<jit_count;j++)
+            if(jit_pool[j]==miss){old=prior[j];break;}
+    }
+    recent[slot]=0;
+    uint8_t *p=jit_pool[slot];
+#if CHAIN
+    jit_join[slot]=255;
+    jit_more[slot]=0;
+#endif
+    prior[slot]=old;
+    first[slot]=op;
+    jit_length[slot]=length;
+    key[slot]=hash;
+    owner[hash]=slot+1;
+    seen[hash]=src;
+    score[hash]=255;
+    jit_builds++;
+    /* EXX returns from the dispatch table. Compare the consumed PC
+     * and the actual code pointer. Only a PC miss may try a sibling.
+     * Every guard failure preserves the mapped fetch pointer. */
+    *p++=0xd9;
+    *p++=0x79; *p++=0xfe; *p++=(uint8_t)(start+1);
+    p=branch(p,0xc2,miss+1);
+    *p++=0x78; *p++=0xfe; *p++=(uint8_t)((start+1)>>8);
+    p=branch(p,0xc2,miss+1);
+    return slot;
+}
+static void link_block(uint16_t start,const uint8_t *src){
     unsigned op=*src;
 #if CHAIN && RAMJIT
     const bool ram=g_wrbase[start>>14]!=NULL;
@@ -455,15 +518,10 @@ static void link_block(uint16_t start,const uint8_t *src,uint16_t resume){
     /* ED fragments can be interior only. Direct tail pointers must
      * always refer to permanent handlers, even after eviction. */
     if(!jit_parts[op].width)return;
-    unsigned hash=bucket(start),slot=jit_index;
+    unsigned slot;
     uint8_t *base,*p=NULL;
     bool child=false;
 #if CHAIN
-    ReturnPlan ret;
-    if(resume){
-        if(!plan_return(&ret,src,resume))return;
-        goto allocate;
-    }
     uint8_t *repeat=NULL;
 decode:;
 #endif
@@ -472,14 +530,14 @@ decode:;
     /* Attempt register allocation first, then the general linker. */
     unsigned width=0,cost=0,refresh=0;
     bool flags=false;
-    unsigned expr=resident(src,ram?13:(child?16:20),&width,&cost,&flags,&refresh,ram,&stored);
+    unsigned expr=resident(src,ram?JIT_RAM_SPAN:(child?16:20),&width,&cost,&flags,&refresh,ram,&stored);
     uint8_t br=src[width];
-    bool loop=!child && expr && !stored && width<=11 && flags &&
+    bool loop=!child && expr && !stored && width<=JIT_RAM_SPAN-2 && flags &&
               (br==0x10 || br==0x18 || (br&0xe7)==0x20) &&
               (int8_t)src[width+1]==-2-(int)width;
     /* An accumulator operation supplies carry directly to the next
      * 16-bit block. Stop at its exit to derive X/Y from the new H. */
-    bool wide=!child && expr && flags && (!ram || (!stored && width<=11)) && br==0xed &&
+    bool wide=!child && expr && flags && (!ram || (!stored && width<=JIT_RAM_SPAN-2)) && br==0xed &&
               (src[width+1]==0x42 || src[width+1]==0x52) && cost<=228;
     if(child){
         if(!flags || expr<3)expr=0;
@@ -527,7 +585,7 @@ decode:;
         if(k+bytes>(child?CHILD-69:ram?BYTES-77:BYTES-73))break;
         bytes+=k;
         unsigned size=q->width==4?2:q->width==5?4:q->width;
-        if(ram && span+(int)size>13)break;
+        if(ram && span+(int)size>JIT_RAM_SPAN)break;
         span+=size;
         s+=size;
         t+=q->cycles;
@@ -586,8 +644,8 @@ decode:;
             unsigned count=span+(ctl<0?0:ctl<4 || ctl==23?2:3);
             uint8_t *q=successor[slot];
             p=jp(p,q);
-            jp(q+96,jit_next);
-            q=check_code(q,src,count,q+96);
+            jp(q+JIT_MISS,jit_next);
+            q=check_code(q,src,count,q+JIT_MISS);
             jp(q,p);
         }
 #endif
@@ -599,65 +657,10 @@ decode:;
     if(!loop && n<3 && !(n==2 && (ctl>=0 || (expr && !ram && br==0x18) ||
        (!ram && (op&0xc7)==0xc6 && src[2]==0xed && (exit_op&0xc7)==0xc0))))return;
     if(ram && !expr && !loop && ctl<0 && n<6 && op!=0x79)return;
-#if CHAIN
-allocate:
-#endif
-    /* Select by address first. CLOCK resolves pool pressure only.
-     * If the directory collided, recycle exactly the displaced slot. */
-    if(owner[hash]){
-        slot=owner[hash]-1;
-        /* Do not immediately evict a fresh directory replacement
-         * when it occupied the current CLOCK hand. */
-        if(jit_count==SLOTS && jit_index==slot)
-            jit_index=(slot+1==SLOTS)?0:slot+1;
-    }
-    else{
-        if(jit_count==SLOTS){
-            while(recent[slot]){
-                recent[slot]=0;
-                slot=(slot+1==SLOTS)?0:slot+1;
-            }
-        }
-        jit_index=(slot+1==SLOTS)?0:slot+1;
-    }
-    if(slot<jit_count)detach(slot);
-    else jit_count++;
-    uint8_t *miss=jit_ops[op],*old=miss;
-    if((uintptr_t)miss>=(uintptr_t)jit_pool &&
-       (uintptr_t)miss<(uintptr_t)jit_pool+sizeof jit_pool){
-        for(unsigned j=0;j<jit_count;j++)
-            if(jit_pool[j]==miss){old=prior[j];break;}
-    }
-    recent[slot]=0;
-    p=base=jit_pool[slot];
-#if CHAIN
-    jit_join[slot]=255;
-    jit_more[slot]=0;
-#endif
-    prior[slot]=old;
-    first[slot]=op;
-    jit_length[slot]=resume?1:n;
-    key[slot]=hash;
-    owner[hash]=slot+1;
-    seen[hash]=src;
-    score[hash]=255;
-    jit_builds++;
-    /* EXX returns from the dispatch table. Compare the consumed PC
-     * and the actual code pointer. Only a PC miss may try a sibling.
-     * Every guard failure preserves the mapped fetch pointer. */
-    *p++=0xd9;
-    *p++=0x79; *p++=0xfe; *p++=(uint8_t)(start+1);
-    p=branch(p,0xc2,miss+1);
-    *p++=0x78; *p++=0xfe; *p++=(uint8_t)((start+1)>>8);
-    p=branch(p,0xc2,miss+1);
-#if CHAIN
-    if(resume){
-        emit_return(p,jit_chain[slot],old+1,src,resume,&ret);
-        jit_length[slot]=ret.refresh;
-        jit_ops[op]=base;
-        return;
-    }
-#endif
+    slot=claim_block(start,src,n);
+    base=jit_pool[slot];
+    p=base+ENTRY_BYTES;
+    uint8_t *old=prior[slot];
     if(start>=0x4000){
         *p++=0xeb;
         p=branch(p,0x21,src);
@@ -864,8 +867,7 @@ body:
         }
     }
     p=ld_bc(p,next);
-    static const uint8_t ep[]={0xd9,0x7a,0xc6,0,0x57,0x0e,0,0xfd,0x09,0xd9};
-    p=copy(p,ep,10);p[-7]=n;p[-4]=t;
+    p=retire(p,n,t);
 #if CHAIN
     if(!stored && !child && dest==start && ((ctl>=0 && ctl<12) || ctl==23)){
         uint8_t *edge=jit_chain[slot];
@@ -955,7 +957,7 @@ body:
 #if CHAIN && !TI84_ROM_COMPRESSED
 /* Learn a CALL site directly or recover it from a sampled RET. Only
  * stable ROM page pointers can identify a bank across remaps. */
-static void learn_return(uint16_t pc){
+static __attribute__((noinline)) void learn_return(uint16_t pc){
     unsigned bank=pc>>14,off=pc&16383;
     if(bank>1 || off<3 || off>16384-24 || !g_rdbase[bank] ||
        g_wrbase[bank] || !g_rdbase[0] || g_wrbase[0])return;
@@ -969,7 +971,14 @@ static void learn_return(uint16_t pc){
     unsigned h=bucket(start);
     if((owner[h] && seen[h]==src) || !jit_parts[*src].width ||
        (*src!=0x3a && resident_kind[*src]==RJ_STOP))return;
-    link_block(start,src,pc);
+    /* Keep the return plan off the ordinary block builder's stack.
+     * Claim a slot only after both code spans have been validated. */
+    ReturnPlan ret;
+    if(!plan_return(&ret,src,pc))return;
+    unsigned slot=claim_block(start,src,ret.refresh);
+    uint8_t *base=jit_pool[slot];
+    emit_return(base+ENTRY_BYTES,jit_chain[slot],prior[slot]+1,src,pc,&ret);
+    jit_ops[*src]=base;
 }
 #endif
 void jit_sample(uint16_t pc,uint16_t sp,int slice){
@@ -989,7 +998,7 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
            owner[h] && score[h]==255 &&
            seen[h]==map+(head&16383)){
             prediction=edge;
-            link_block(head,seen[h],0);
+            link_block(head,seen[h]);
             prediction=0;
         }
     }
@@ -1033,7 +1042,7 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
         const uint8_t *head=src-back;
         if(stride_loop(head)){
             unsigned h=bucket(pc-back);
-            if(!owner[h] || seen[h]!=head)link_block(pc-back,head,0);
+            if(!owner[h] || seen[h]!=head)link_block(pc-back,head);
             return;
         }
     }
@@ -1082,7 +1091,7 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
 hot:
         hash=bucket(pc);
         if(score[hash]<5 || seen[hash]!=src){
-            seen[hash]=src;score[hash]=5;link_block(pc,src,0);
+            seen[hash]=src;score[hash]=5;link_block(pc,src);
         }
         return;
     }
@@ -1097,7 +1106,7 @@ hot:
     unsigned threshold=(rule&FOUR)?4:2;
     if(++score[hash]<threshold)return;
     score[hash]=5;
-    link_block(pc,src,0);
+    link_block(pc,src);
 }
 #else
 uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;

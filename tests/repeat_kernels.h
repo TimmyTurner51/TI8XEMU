@@ -23,7 +23,7 @@ static void decimal_program(unsigned page,unsigned off,bool sub,int edit){
     if(edit==58)code[2]=0x44; /* Overlap with the source. */
     for(unsigned j=0;j<sizeof code;j++)mem_poke_byte(page+off+j,code[j]);
 }
-enum { PLANS=512*8, SPANS=12*2*2*8, PROBES=42 };
+enum { PLANS=512*8, SPANS=12*2*2*8, PROBES=47 };
 static void native_word(unsigned at,unsigned value){
     for(unsigned j=0;j<3;j++)mem_poke_byte(at+j,value>>(8*j));
 }
@@ -85,7 +85,7 @@ static void lcd_port_case(unsigned n,unsigned sp,unsigned ram,bool verify){
 }
 
 static void native_case(void){
-    static unsigned row,mask,flags,room,changed;
+    static unsigned row,mask,flags,room,changed,probe_slot,probe_id;
     static unsigned counter_at,expected,read_value,is_out;
     static unsigned char planes[3][14];
     const unsigned bases[]={fb,prev,older};
@@ -110,6 +110,8 @@ static void native_case(void){
             if((cpu.registers.A!=0)!=changed)exit(83);
         }else if(i<=PLANS+SPANS+PROBES){
             if((cpu.registers.A!=0)!=changed)exit(84);
+            if(mem_peek_long(probe_slot)!=(probe_id&0xffffff) ||
+               mem_peek_byte(probe_slot+3)!=(probe_id>>24))exit(87);
         }else if(i<=PLANS+SPANS+PROBES+PORT_CASES){
             unsigned count=mem_peek_long(counter_at)|(unsigned)mem_peek_byte(counter_at+3)<<24;
             if(count!=expected || mem_peek_byte(g+4)!=read_value ||
@@ -174,13 +176,27 @@ static void native_case(void){
     }else if(i<PLANS+SPANS+PROBES){
         entry=probe;
         unsigned k=i-PLANS-SPANS,id=0x12345678;
-        unsigned slot=cache+46*((id^(id>>18))&63);
-        native_word(slot,id);mem_poke_byte(slot+3,id>>24);mem_poke_byte(slot+4,41);
-        for(unsigned j=0;j<41;j++){
-            mem_poke_byte(slot+5+j,j+1);
-            mem_poke_byte(ram+j,(j+1)^(j==k));
+        if(k<42){
+            unsigned slot=cache+46*(((id+41)^id)&31);
+            native_word(slot,id);mem_poke_byte(slot+3,id>>24);mem_poke_byte(slot+4,41);
+            for(unsigned j=0;j<41;j++){
+                mem_poke_byte(slot+5+j,j+1);
+                mem_poke_byte(ram+j,(j+1)^(j==k));
+            }
+            changed=k<41;
+        }else{
+            /* Two synthetic 41-byte patterns share slot 23. Exercise
+             * cold insertion, replacement, a hit, a byte edit and reuse. */
+            unsigned start=(k==42 || k==46)?0:32;
+            id=2166136261u;
+            changed=k==45;
+            for(unsigned j=0;j<41;j++){
+                id=(id^(start+j))*16777619u;
+                mem_poke_byte(ram+j,(start+j)^(changed && j==40));
+            }
+            if((((id+41)^id)&31)!=23)exit(88);
         }
-        changed=k<41;
+        probe_id=id;probe_slot=cache+46*(((id+41)^id)&31);
         native_word(sp+3,ram);native_word(sp+6,41);
         native_word(sp+9,id);native_word(sp+12,id>>24);
     }else if(i<PLANS+SPANS+PROBES+PORT_CASES){

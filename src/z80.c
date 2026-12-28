@@ -792,17 +792,74 @@ extern uint16_t fast_sum(const uint8_t *src, unsigned n, uint16_t sum, uint8_t d
  * Exclude stores that could overwrite the repeating opcode, even via aliases. */
 #include "color.h"
 #include "colorloops.h"
+/* ED B0/B8 and the archive reader share the same bank and alias
+ * bounds. Keep the fast path for short transfers with a full budget.
+ * BC=0 denotes a 65536-byte transfer, so do not cap it at zero. */
+static __attribute__((noinline)) bool repeat_copy(Z80 *c,unsigned room,bool back,bool archive){
+    uint16_t from=get_hl(c),to=get_de(c),count=get_bc(c);
+    if(archive && from>=0x8000u)return false;
+    const uint8_t *src=slot_rd(from);
+    uint8_t *dst=slot_wr(to);
+    if(!src || !dst)return false;
+    unsigned f=off14(from),d=off14(to);
+    unsigned n;
+    if(archive)n=room/56u;
+    else if(count && count<=255 && count*21u<=room)n=count;
+    else n=room/21u;
+    if(count && n>count)n=count;
+    unsigned sf=back?f+1:16384-f, sd=back?d+1:16384-d;
+    if(n>sf)n=sf;
+    if(n>sd)n=sd;
+    if(dst==slot_wr(c->pc)){
+        unsigned start=back?d+1-n:d,pos=off14(c->pc);
+        if(start<pos+(archive?18u:2u) && start+n>pos)return false;
+    }
+    uint8_t v=back?fast_back(src+f,dst+d,n):fast_copy(src+f,dst+d,n);
+    unsigned step=back?-n:n;
+    set_hl(c,from+step);
+    set_de(c,to+step);
+    count-=n;
+    if(archive){
+        finish_bc(c,count);
+        charge(c,8*n,56u*n-(count?0:5));
+        if(!count)c->pc+=18;
+    }else{
+        set_bc(c,count);
+        v+=c->a;
+        c->f=(c->f & (SF|ZF|CF)) | ((v & 2) << 4) | (v & XF) | (count ? PF : 0);
+        charge(c,2*n,21u*n-(count?0:5));
+        if(!count)c->pc+=2;
+    }
+    return true;
+}
+
 static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
     uint16_t pc = c->pc;
     const uint8_t *code = slot_rd(pc);
     unsigned pcoff = off14(pc);
     if (!code || pcoff > 0x3FF5u) return false;
     code += pcoff;
-    uint16_t count = get_bc(c);
-    /* The idempotent load/store delay and block copies do not
-     * touch the color controller. Avoid probing its drawing kernels. */
-    if(model==MCSE && !(*code==0x7e && code[1]==0x77) &&
-       !(*code==0xed && (code[1]&0xf7)==0xb0) && color_loop(c,code,room)){
+    /* LD A,(HL) / LD (HL),A / DEC BC / LD A,C / OR B / JP NZ,self.
+     * Only elide the idempotent access on ordinary, identical R/W RAM.
+     * The scheduler and interrupt checks bound each group of iterations. */
+    if(*code==0x7e && code[1]==0x77){
+        static const uint8_t delay[]={0x0b,0x79,0xb0,0xc2};
+        if(ram_dst(get_hl(c),pc) && !memcmp(code+2,delay,sizeof delay) && match_addr(code+6,pc)){
+            uint16_t count=get_bc(c);
+            unsigned n=room/38u;
+            if(count && n>count)n=count;
+            if(n>0xffffu)n=0xffffu;
+            count-=n;
+            finish_bc(c,count);
+            charge(c,6*n,38u*n);
+            if(!count)c->pc+=8;
+            return true;
+        }
+        return false;
+    }
+    if(*code==0xed && (code[1]&0xf7)==0xb0)
+        return repeat_copy(c,room,code[1]==0xb8,false);
+    if(model==MCSE && color_loop(c,code,room)){
         color_burst=true;
         return true;
     }
@@ -832,22 +889,6 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
         charge(c,5*n,37u*n);
         mem_count_status_reads(n);
         return true;
-    }
-    /* LD A,(HL) / LD (HL),A / DEC BC / LD A,C / OR B / JP NZ,self.
-     * Only elide the idempotent access on ordinary, identical R/W RAM.
-     * The scheduler and interrupt checks bound each group of iterations. */
-    if(*code==0x7e){
-        static const uint8_t delay[]={0x7e,0x77,0x0b,0x79,0xb0,0xc2};
-        if(ram_dst(get_hl(c),pc) && !memcmp(code,delay,6) && match_addr(code+6,pc)){
-            unsigned n=room/38u;
-            if(count && n>count)n=count;
-            if(n>0xffffu)n=0xffffu;
-            count-=n;
-            finish_bc(c,count);
-            charge(c,6*n,38u*n);
-            if(!count)c->pc+=8;
-            return true;
-        }
     }
     /* IN A,(04) / AND n / CP B / LD B,A / JR NZ,reload /
      * DEC HL / LD A,L / OR H / JR NZ,loop. The input is constant
@@ -923,8 +964,8 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
     /* One complete GrayLib scanline costs 995 T states. Do not cross
      * a scheduler boundary, page end or code-overwriting stack write. */
     if (code[0]==6 && room>=118 && c->a>=128 && c->a<192 &&
-        pcoff<=16384-33u && !((code)[0]!=0x06 || (code)[1]!=0x0c || (code)[32]!=0xdf ||
-            loop_diff(code,33,0xd1dbe6b1UL))) {
+        pcoff<=16384-33u && code[1]==0x0c && code[32]==0xdf &&
+        !loop_diff(code,33,0xd1dbe6b1UL)) {
         unsigned sp=off14(c->sp), pos=pcoff;
         uint8_t *stack=slot_wr(c->sp);
         if (!stack || sp<4 || (stack==slot_wr(pc) && sp>pos && sp-4<pos+33u))return false;
@@ -999,45 +1040,10 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
         charge(c,8*done,995u*done);
         return true;
     }
-    /* Archive read. Only batch until HL reaches 8000h. The real
-     * branches, bank change and pointer reset execute at the boundary. */
-    if (code[0]==0xcb && off14(pc)<=16384-18u &&
-        !((code)[0]!=0xcb || (code)[1]!=0x7c || (code)[17]!=0xee ||
-            loop_diff(code,18,0xc6e88dd7UL))) {
-        unsigned from=get_hl(c),to=get_de(c),off=off14(to);
-        const uint8_t *src=slot_rd(from);
-        uint8_t *dst=slot_wr(to);
-        if (!src || !dst || from>=32768) return false;
-        unsigned n=room/56u;
-        if (count && n>count)n=count;
-        if (n>16384-off)n=16384-off;
-        if (n>16384-off14(from))n=16384-off14(from);
-        unsigned pos=off14(pc);
-        if (dst==slot_wr(pc) && off<pos+18u && off+n>pos) return false;
-        fast_copy(src+off14(from),dst+off,n);
-        set_hl(c,from+n);set_de(c,to+n);
-        count-=n;finish_bc(c,count);
-        charge(c,8*n,56u*n-(count?0:5));
-        if (!count)c->pc+=18u;
-        return true;
-    }
-    if (code[0]==0xed && code[1]==0xb1) {
-        unsigned from=get_hl(c),offset=off14(from),n=room/21u;
-        const uint8_t *p=slot_rd(from);
-        if (!p)return false;
-        if (count && n>count)n=count;
-        if (n>16384-offset)n=16384-offset;
-        unsigned used=1;
-        while(used<n && p[offset+used-1]!=c->a) used++;
-        set_hl(c,from+used-1);set_bc(c,count-used+1);
-        c->pc+=2;
-        charge(c,2*used,21u*used-21u+block_cp(c,1,1));
-        return true;
-    }
     /* Additional RAM kernels used by Axe. Match all instruction bytes on each
      * entry. Neither loop writes guest memory. Guard against page crossings. */
-    if (code[0]==0x1a && pcoff<=16384-12u && !((code)[0]!=0x1a || (code)[1]!=0xae || (code)[11]!=0xf4 ||
-            loop_diff(code,12,0xd8f29124UL))) {
+    if (code[0]==0x1a && pcoff<=16384-12u && code[1]==0xae && code[11]==0xf4 &&
+        !loop_diff(code,12,0xd8f29124UL)) {
         uint16_t de=get_de(c),hl=get_hl(c);
         const uint8_t *x=slot_rd(de),*y=slot_rd(hl);
         unsigned dx=off14(de), dy=off14(hl);
@@ -1058,30 +1064,24 @@ static __attribute__((noinline)) bool run_repeat(Z80 *c, unsigned room) {
         if (!c->b) c->pc+=12u;
         return true;
     }
-    if (code[0]==0xED && (code[1]==0xB0 || code[1]==0xB8)) {
-        bool back=code[1]==0xB8;
-        uint16_t from=get_hl(c), to=get_de(c);
-        const uint8_t *src=slot_rd(from);
-        uint8_t *dst=slot_wr(to);
-        unsigned n=(count && count<=255 && count*21u<=room) ? count : room/21u, f=off14(from), d=off14(to);
-        if (!src || !dst) return false;
-        if (count && n>count) n=count;
-        unsigned sf=back?f+1:16384-f, sd=back?d+1:16384-d;
-        if (n>sf) n=sf;
-        if (n>sd) n=sd;
-        if (dst==slot_wr(pc)) {
-            unsigned start=back?d+1-n:d;
-            if (start<=pcoff+1 && start+n>pcoff) return false;
-        }
-        uint8_t v=back?fast_back(src+f,dst+d,n):fast_copy(src+f,dst+d,n);
-        set_hl(c,back?from-n:from+n);
-        set_de(c,back?to-n:to+n);
-        count -= n;
-        set_bc(c, count);
-        v += c->a;
-        c->f = (c->f & (SF|ZF|CF)) | ((v & 2) << 4) | (v & XF) | (count ? PF : 0);
-        charge(c,2*n,21u*n - (count ? 0 : 5));
-        if (!count) c->pc += 2;
+    /* Archive read. Only batch until HL reaches 8000h. The real
+     * branches, bank change and pointer reset execute at the boundary. */
+    if (code[0]==0xcb && pcoff<=16384-18u && code[1]==0x7c && code[17]==0xee &&
+        !loop_diff(code,18,0xc6e88dd7UL)) {
+        return repeat_copy(c,room,false,true);
+    }
+    uint16_t count=get_bc(c);
+    if (code[0]==0xed && code[1]==0xb1) {
+        unsigned from=get_hl(c),offset=off14(from),n=room/21u;
+        const uint8_t *p=slot_rd(from);
+        if (!p)return false;
+        if (count && n>count)n=count;
+        if (n>16384-offset)n=16384-offset;
+        unsigned used=1;
+        while(used<n && p[offset+used-1]!=c->a) used++;
+        set_hl(c,from+used-1);set_bc(c,count-used+1);
+        c->pc+=2;
+        charge(c,2*used,21u*used-21u+block_cp(c,1,1));
         return true;
     }
     /* IN A,(0) / AND 3 / CP (HL) / RET NZ / DEC BC / LD A,C / OR B /

@@ -106,11 +106,11 @@ def native(emit):
          '_off14:','ld hl,3','add hl,sp','ld de,0','ld e,(hl)','inc hl',
          'ld a,(hl)','and $3f','ld d,a','ex de,hl','ret')
     # The expected ID is a constant supplied by the decoder. Its slot
-    # is ((id ^ (id >> 18)) & 63). A cached hit still compares every
+    # is (((id + n) ^ id) & 31). A cached hit still compares every
     # byte in RAM. On a cold ID, tail-call the original C matcher.
     emit('extern _loop_cache','extern _loop_cold','public _loop_diff',
          '_loop_diff:','push ix','ld ix,0','add ix,sp',
-         'ld a,(ix+14)','rrca','rrca','xor (ix+12)','and 63',
+         'ld a,(ix+9)','add a,(ix+12)','xor (ix+12)','and 31',
          'ld hl,46','ld h,a','mlt hl','ld de,_loop_cache','add hl,de',
          'ld de,(ix+12)','push hl','ld hl,(hl)','or a','sbc hl,de',
          'pop hl','jr nz,loop_cold','inc hl','inc hl','inc hl',
