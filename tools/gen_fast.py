@@ -465,7 +465,16 @@ for op in range(256):
             flags()
             emit('exx','inc d','inc d','inc d','ld c,14','add iy,bc','exx','jp next_op',
                  'dec_bc_back:','dec hl','dec_bc_plain:')
-        load(p,short=True);emit(('dec' if op&8 else 'inc')+'.sis de');save(p);end(6)
+        # INC/DEC rr preserve guest F. Only touch the high byte on
+        # carry/borrow. The relative branch stays in the JIT fragment.
+        hi,lo=pairs[p]
+        if op&8:
+            emit(f'ld a,(ix+{lo})','sub 1',f'ld (ix+{lo}),a',
+                 f'jr nc,pair_done_{op}',f'dec (ix+{hi})')
+        else:
+            emit(f'inc (ix+{lo})',f'jr nz,pair_done_{op}',f'inc (ix+{hi})')
+        emit(f'pair_done_{op}:')
+        end(6)
     elif op in (2,0x12,0x0a,0x1a,0x32,0x3a):
         if op==0x1a:emit('inc hl','ld a,(hl)','dec hl','cp $8E','jp z,digits_try','cp $86','jp z,digits_try',
                          'cp $13','jr nz,chk_1a_ae',
@@ -726,17 +735,20 @@ for op in range(256):
             # Fast path for OS flag bytes. Require a RAM mapping and
             # bound the entire signed displacement range to slot 2.
             emit('inc hl','ld a,(hl)','cp $CB','jp nz,fd_plain',
-                 'ld a,(ix+23)','sub $81','cp $3E','jp nc,fd_plain',
-                 'inc hl','ld a,(hl)','ld e,a','add a,a','sbc a,a','ld d,a',
-                 'inc hl','ld a,(hl)',"ex af,af'",'push hl','ld hl,(ix+22)','add.sis hl,de',
+                 # Load guest IY once. Reuse D for the slot guard
+                 # and DE for the indexed address. SIS drops WZ's byte.
+                 'ld de,(ix+22)','ld a,d','sub $81','cp $3E','jp nc,fd_plain',
+                 'inc hl','ld a,(hl)',"ex af,af'",'inc hl','ld a,(hl)','push hl',
+                 "ex af,af'",'ld l,a','add a,a','sbc a,a','ld h,a','add.sis hl,de',
                  'ex de,hl','fd_bias:','ld hl,0','add hl,de',
                  "ex af,af'",'inc.sis bc','inc.sis bc','inc.sis bc',
                  # Inline fd_ram to save a 4-cycle jump on every OS flag test/edit.
                  'fd_ram:','exx','ld c,a','ld hl,bit_table','add hl,bc',
-                 'ld a,(hl)','or a','jp z,fd_back','inc d','bit 7,c','jr z,fd_test',
+                 'ld a,(hl)','or a','jr z,fd_back','inc d','bit 7,c','jr z,fd_test',
                  'bit 6,c','exx','jr z,fd_clear','or (hl)','jr fd_write',
                  'fd_clear:','cpl','and (hl)','fd_write:','ld (hl),a','ld (ix+24),e','ld (ix+25),d',
                  'pop hl','jp done_23',
+                 'fd_back:','exx','pop hl','jp cb_back',
                  'fd_test:','exx','ld (ix+24),e','ld (ix+25),d',
                  'and (hl)','jr nz,fd_nonzero','ld a,$54','jr fd_flags',
                  'fd_nonzero:','and $80','or $10',
@@ -757,7 +769,6 @@ for op in range(256):
                  'fd_ret_no:','inc (ix+27)','ld de,5','add iy,de','jp nc,linear_next','jp finished',
                  'fd_retz:','inc bc','bit 6,e','jp nz,ret_cc_take','jr fd_ret_no',
                  'fd_other:','inc bc','jp code_ready',
-                 'fd_back:','exx','pop hl','jp cb_back',
                  'fd_unmapped:', 'pop hl','dec hl','dec hl',
                  'fd_plain:', 'dec hl')
         emit('call fetch','cp $CB','jp z,'+label+'_cb',

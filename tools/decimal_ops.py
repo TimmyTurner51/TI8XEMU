@@ -29,27 +29,30 @@ def decimal_ops(emit,load,save,flags):
     emit('copy_decimal:', 'ld a,c','sub $90','cp 19','jp nc,one_ldi',
          'and 1','jp nz,one_ldi','ld a,(_decimal_pattern+2)','or a','jp z,one_ldi',
          'lea hl,iy','ld de,176','add hl,de','jp c,one_ldi')
-    for reg in (10,8):
-        emit(f'ld a,(ix+{reg})','sub $80','cp $3F','jp nc,one_ldi')
+    # Keep both guest addresses live from the page guards through
+    # the arithmetic. Save the destination mapping once for LDIR.
     emit('ld hl,(_fast_write_bias+6)','ld a,h','or l','jp z,one_ldi',
-         'ld a,$A6','sub c','srl a','ld c,a','ld b,0')
-    # Update guest pairs with the byte count. Preserve original pointers.
-    for p in (2,1):
-        load(p)
-        emit('push de','ex de,hl','add.sis hl,bc')
-        save(p,'hl')
-    load(0,'hl')
+         'ld d,(ix+10)','ld a,d','sub $80','cp $3F','jp nc,one_ldi',
+         'ld e,(ix+8)','ld a,e','sub $80','cp $3F','jp nc,one_ldi',
+         'push hl','ld a,$A6','sub c','srl a','ld c,a','ld b,0',
+         'ld hl,0','ld h,d','ld l,(ix+11)','push hl','add.sis hl,bc')
+    save(2,'hl')
+    emit('ld h,e','ld l,(ix+9)','push hl','add.sis hl,bc')
+    save(1,'hl')
+    load(0,'hl',short=True)
     emit('or a','sbc.sis hl,bc')
     save(0,'hl')
+    # Retain S,Z,C and PV in E' during the pointer arithmetic. Add
+    # the undocumented bits from A + the last byte only at commit.
     emit('ld a,(ix+5)','and $C1','ld e,a',
          'ld a,h','or l','jr z,decimal_flags','set 2,e','decimal_flags:',
-         'ld a,e','ld (ix+5),a',
-         'ld a,c','add a,a','ld e,a','add a,(ix+27)','ld (ix+27),a',
-         'ld a,e','add a,a','add a,a','add a,a','ld de,0','ld e,a','add iy,de',
-         'ld hl,(_fast_write_bias+6)','pop de','add hl,de','ex de,hl',
+         'ld a,e','exx','ld e,a','exx',
+         'ld a,c','add a,a','exx','add a,d','ld d,a','exx',
+         'ld hl,16','ld h,c','mlt hl','ex de,hl','add iy,de',
+         'pop de','pop hl','ex (sp),hl','add hl,de','ex de,hl',
          'pop hl','push de','ld de,(_fast_read_bias+6)','add hl,de','pop de',
          'ldir','dec de','ld a,(de)','add a,(ix+4)','ld h,a','and 8',
-         'bit 1,h','jr z,decimal_xy','or $20','decimal_xy:','or (ix+5)','ld (ix+5),a',
+         'bit 1,h','jr z,decimal_xy','or $20','decimal_xy:','exx','or e','exx','ld (ix+5),a',
          'ld bc,$1AA4','jp next_op')
 
     # At ROM mount, scan the immutable bank for LD DE,nn followed by

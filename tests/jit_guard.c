@@ -19,6 +19,11 @@ asic_rev_t gui_handle_reset(const boot_ver_t *b,asic_rev_t r,asic_rev_t d,
 static unsigned checks_pc,pops_pc,chain,frame,mode,rdbase,read_bias,write_base,dirty;
 static unsigned g,checkpoints,retchecks,retpops,joins;
 static FILE *out;
+#ifdef TI8XEMU_TRACE
+extern void trace_begin(unsigned);
+extern void trace_end(const char *);
+static const char *trace_file;
+#endif
 static void host_pointer(unsigned addr,unsigned ptr){
     mem_poke_byte(dirty,1);
     for(unsigned j=0;j<3;j++)mem_poke_byte(addr+j,ptr>>(8*j));
@@ -74,6 +79,9 @@ static void successor_case(unsigned n){
         fprintf(stderr,"Successors %u cases, word %u test %u branch %u mask %u rotate %u\n",
                 TOTAL,pair_hits,test_hits,branch_hits,mask_hits,rotations);
         if(mem_peek_byte(mode) && (!rotations || !pair_hits || !test_hits || !branch_hits || !mask_hits))exit(91);
+#ifdef TI8XEMU_TRACE
+        trace_end(trace_file);
+#endif
         if(fclose(out))exit(96);
         if(mem_peek_byte(mode)==1){native_case();return;}
         exit(0);
@@ -647,6 +655,9 @@ static void run_case(void){
 }
 void observe_jit(unsigned pc){
     if(native_index){if(pc==frame)native_case();return;}
+#ifdef TI8XEMU_TRACE
+    if(pc==frame && !checkpoints)trace_begin(g);
+#endif
     if(pc==frame)run_case();
     if(pc==rotate_pc)rotations++;
     if(pc==pair_pc)pair_hits++;
@@ -710,6 +721,10 @@ void observe_jit(unsigned pc){
 }
 
 int main(int argc,char **argv){
+#ifdef TI8XEMU_TRACE
+    if(argc!=6)return 2;
+    trace_file=argv[--argc];
+#endif
     if(argc!=5 || emu_load(EMU_DATA_IMAGE,argv[1]))return 2;
     emu_set_run_rate(1000);
     FILE *map=fopen(argv[2],"r");

@@ -372,11 +372,12 @@ def short_ldir(emit,load):
          'ld a,d','and $3F','cp $3F','jp z,ldir_miss',
          'ldir_source_check:', 'ld a,(ix+11)','add a,l','jr nc,ldir_time',
          'ld a,(ix+10)','and $3F','cp $3F','jp z,ldir_miss',
-         'ldir_time:', 'push bc','ld bc,0','ld c,l','push de',
-         'ld h,21','mlt hl','lea de,iy','add hl,de','jp c,ldir_abort',
-         # Recover the destination as a zero-extended address and keep
-         # the original word on the stack for the failure exits below.
-         'pop hl','push hl','ld de,0','ld d,h','ld e,l',
+         # Reserve 21*n once. Keep the destination in HL through the
+         # budget check. Restore IY on either mapping failure. On success
+         # only the final, non-repeating iteration costs five ticks less.
+         'ldir_time:', 'push iy','push bc','ld bc,0','ld c,l',
+         'ld h,21','mlt hl','ex de,hl','add iy,de','jr c,ldir_no_time',
+         'ld de,0','ld d,h','ld e,l','push de',
          'bit 6,d','ld hl,(_fast_write_bias+6)','jr z,ldir_dst',
          'ld hl,(_fast_write_bias+9)','ldir_dst:',
          'ld a,h','or l','jr z,ldir_abort','add hl,de','push hl')
@@ -388,12 +389,12 @@ def short_ldir(emit,load):
          'ex de,hl','add.sis hl,bc','ld (ix+10),h','ld (ix+11),l',
          'ex de,hl','pop de','ex (sp),hl','add.sis hl,bc',
          'ld (ix+8),h','ld (ix+9),l','pop hl',
-         'ld a,c','ldir','pop bc','ld h,a','dec de','ld a,(de)',
+         'ld a,c','ldir','pop bc','pop hl','lea iy,iy-5',
+         'add a,a','exx','add a,d','ld d,a','exx','dec de','ld a,(de)',
          'add a,(ix+4)','ld d,a','and 2','rlca','rlca','rlca','rlca','ld e,a',
          'ld a,d','and 8','or e','ld e,a','ld a,(ix+5)','and $C1','or e','ld (ix+5),a',
-         'ld a,h','add a,a','add a,(ix+27)','ld (ix+27),a',
-         'xor a','ld (ix+6),a','ld (ix+7),a','ld a,h','ld hl,21','ld h,a','mlt hl',
-         'ld de,-5','add hl,de','ex de,hl','add iy,de','jp next_op',
-         'ldir_unmap:', 'pop hl','ldir_abort:', 'pop de','ld h,b','ld l,c','pop bc',
+         'xor a','ld (ix+6),a','ld (ix+7),a','jp next_op',
+         'ldir_unmap:', 'pop hl','ldir_abort:', 'pop hl',
+         'ldir_no_time:','ex de,hl','ld h,b','ld l,c','pop bc','pop iy',
          'ldir_miss:', 'ld (ix+6),h','ld (ix+7),l','ld (ix+8),d','ld (ix+9),e',
          'jp index_back')
