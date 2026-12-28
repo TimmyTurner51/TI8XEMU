@@ -64,9 +64,11 @@ def descriptors(emit,meta,entries):
     # guest data but use H for the undocumented bits of the word result.
     emit('public _jit_sbc_bc','public _jit_sbc_de','_jit_sbc_bc:',
          'sbc.sis hl,bc','jr live_word','_jit_sbc_de:','sbc.sis hl,de','live_word:')
-    for i,r in enumerate('bcde'):emit(f'ld (ix+{i+6}),{r}')
+    for i,r in enumerate('bcde'):
+        if r=='d':emit('live_de:')
+        emit(f'ld (ix+{i+6}),{r}')
     emit('live_hl:','ld (ix+10),h','ld (ix+11),l','ld (ix+4),a','ld a,h','jr live_flags',
-         'public _jit_short_de','_jit_short_de:','sbc.sis hl,de','jr live_hl')
+         'public _jit_short_de','_jit_short_de:','sbc.sis hl,de','jr live_de')
     # Preserve all live registers, including the alternate AF used by loops.
     # The saved A slot is temporary until jit_leave commits guest state.
     emit('public _jit_mapped','_jit_mapped:', 'push hl','push de','push af',

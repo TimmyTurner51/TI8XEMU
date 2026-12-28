@@ -75,6 +75,7 @@ static unsigned mapped_copy_pc,index_back_pc,copy_probe,copy_mask;
 static bool live_copy;
 static unsigned push_try_pc,io_send_pc,next_op_pc,push_io,out_iter_pc,out_iterations;
 static unsigned scale_pc,quotient_pc,scaled,divided,leaf_done_pc,leaf_hits;
+static unsigned sub_bc,sub_de,hits_bc,hits_de,hits_imm,sub_case;
 static bool stack_testing,after_setup,after_add,after_push;
 /* Source, destination, count. Include overlap in both directions,
  * crossings within and between banks, wrap, and rewritten opcodes. */
@@ -127,7 +128,14 @@ static void stack_case(unsigned n){
          * and require a fallback when PUSH wraps SP onto FFFE. */
         {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
         {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
-        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76}
+        {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
+        /* Sample an interior instruction on the first visit. Subsequent
+         * entries must compute a live subtraction and branch at the
+         * correct deadline, including after an operand edit in RAM. */
+        {0xeb,0x21,0xff,0x12,0xb7,0xed,0x52,0xda,0x4b,0xdc,0x0c,0x76},
+        {0x0e,3,0xb7,0xed,0x42,0x18,1,0x0c,0x76},
+        /* Existing immediate ALU path shares the short word exit. */
+        {0xe6,31,0xed,0x52,0xd8,0x76}
     };
     enum { WINDOWS=sizeof limits/sizeof limits[0], PROGRAMS=sizeof program/sizeof program[0],
            TOTAL=(PROGRAMS+sizeof copy_cases/sizeof copy_cases[0])*WINDOWS*4 };
@@ -144,7 +152,7 @@ static void stack_case(unsigned n){
             fputc(mem_peek_byte(physical(at)),out);
             fputc(mem_peek_byte(physical(at+1)),out);
         }else{
-            if(((prior>=11 && prior<16) || prior>=21) && pair>=2)addr=fb+2*(pair-2);
+            if(((prior>=11 && prior<16) || (prior>=21 && prior<=23)) && pair>=2)addr=fb+2*(pair-2);
             fputc(mem_peek_byte(addr),out);fputc(mem_peek_byte(addr+1),out);
         }
     }
@@ -155,7 +163,8 @@ static void stack_case(unsigned n){
         fprintf(stderr,"Native output iterations %u\n",out_iterations);
         fprintf(stderr,"Scale and divide hits %u %u\n",scaled,divided);
         fprintf(stderr,"Pointer leaf completions %u\n",leaf_hits);
-        if(mem_peek_byte(mode)==1 && !leaf_hits)exit(95);
+        fprintf(stderr,"Native word blocks BC %u DE %u immediate %u\n",hits_bc,hits_de,hits_imm);
+        if(mem_peek_byte(mode)==1 && (!leaf_hits || !hits_bc || !hits_de || !hits_imm))exit(95);
         /* All three setup variants must reach the native transfer,
          * not merely produce correct bytes by falling back. */
         if(mem_peek_byte(mode) && copy_mask!=7)exit(94);
@@ -164,6 +173,7 @@ static void stack_case(unsigned n){
         decimal_case(0);return;
     }
     unsigned kind=n/(4*WINDOWS),budget=limits[(n/4)%WINDOWS];
+    sub_case=kind;
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
     host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
     if(kind<PROGRAMS)for(unsigned j=0;j<sizeof program[0];j++)
@@ -195,6 +205,29 @@ static void stack_case(unsigned n){
         }
         state[8]=v[1]>>8;state[9]=v[1];
         state[10]=v[0]>>8;state[11]=v[0];
+    }else if(kind>=24){
+        unsigned visit=n%(WINDOWS*4);
+        state[4]=n*17;state[5]=n*11;
+        state[8]=n>>3;state[9]=n*13;
+        state[10]=n*3;state[11]=n*7;
+        if(kind==24){
+            state[0]=0x40;
+            for(unsigned j=0;j<sizeof program[0];j++)mem_poke_byte(ram+0x1c40+j,program[kind][j]);
+            if(!visit)budget=14;
+            if(visit>=WINDOWS*2)mem_poke_byte(ram+0x1c42,0x01);
+        }else if(kind==25){
+            unsigned rom=mem_peek_long(rdbase);
+            for(unsigned j=0;j<sizeof program[0];j++)mem_poke_byte(rom+0x3690+j,program[kind][j]);
+            if(!visit)budget=7;
+            state[0]=0x90;state[1]=0x36;
+        }else{
+            unsigned rom=mem_peek_long(rdbase);
+            mem_poke_byte(rom+0x36cf,0);
+            for(unsigned j=0;j<sizeof program[0];j++)mem_poke_byte(rom+0x36d0+j,program[kind][j]);
+            state[0]=0xcf;state[1]=0x36;
+            if(!visit)budget=4;
+            native_word(ram+0x3fd0,0x36d5);
+        }
     }else if(kind==20){
         /* The callee begins two instructions into an eight-DEC ladder.
          * Test the actual CALL target, the return word and short slices. */
@@ -557,6 +590,9 @@ void observe_jit(unsigned pc){
         if(stack_testing){
             if(pc==next_op_pc)after_setup=after_add=after_push=false;
             if(pc==leaf_done_pc)leaf_hits++;
+            if(pc==sub_bc && sub_case==25)hits_bc++;
+            if(pc==sub_de && sub_case==24)hits_de++;
+            if(pc==sub_de && sub_case==26)hits_imm++;
             if(pc==scale_pc)scaled++;
             if(pc==quotient_pc)divided++;
             if(pc==out_iter_pc)out_iterations++;
@@ -602,6 +638,8 @@ int main(int argc,char **argv){
     unsigned addr,sync=0;
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
+        if(!strcmp(sym,"_jit_sbc_bc"))sub_bc=addr;
+        if(!strcmp(sym,"_jit_short_de"))sub_de=addr;
         if(!strcmp(sym,"leaf_done"))leaf_done_pc=addr;
         if(!strcmp(sym,"scale_add"))scale_pc=addr;
         if(!strcmp(sym,"quotient_loop"))quotient_pc=addr;

@@ -792,8 +792,13 @@ body:
             static const uint8_t lp[]={0xd9,0x0e,0,0xfd,0x09,0x7a,0xd9,8};
             p=copy(p,lp,8);p[-6]=t;
         }
-        bool narrow=wide && width==2 && (op&0xc7)==0xc6 && src[3]==0x52;
-        unsigned skip=narrow?6:0;
+        /* The prologue loads B,C,D,E,H,L,A with three bytes each.
+         * Both forms preserve BC. EX DE,HL followed by LD HL,nn also
+         * discards the old DE, but the exit must save DE = old HL. */
+        bool narrow=wide && src[width+1]==0x52 &&
+            ((width==2 && (op&0xc7)==0xc6) ||
+             (width==5 && op==0xeb && src[1]==0x21 && src[4]==0xb7));
+        unsigned skip=narrow?(op==0xeb?12:6):0;
         p=copy(p,jit_enter+skip,prefix-skip);
         uint8_t *head=p;
         p=emit_expr(p,src,width);
@@ -1038,11 +1043,24 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
     }
     if(i==0xcd){learn_bit(g_rdbase[0],src[1]|((uint16_t)src[2]<<8));return;}
     if(!page && (i&0xdf)==0xdd && src[1]==0xcb){learn_bit(g_rdbase[0],pc);return;}
+    /* Recover a candidate block head when the sample lands on OR A
+     * or the ED prefix of SBC HL,rr. The bytes before the sample might
+     * be operands. Entry still requires a fetch at that exact PC and
+     * the usual mapping and RAM byte guards. */
+    unsigned back=i==0xed?1:0;
+    const uint8_t *sub=src-back;
+    if(sub[0]==0xb7 && sub[1]==0xed && (sub[2]&0xef)==0x42){
+        if(resident_kind[sub[-2]]==RJ_IMM)back+=2;
+        else if(sub[-3]==0x21 && sub[-4]==0xeb)back+=4;
+        else return;
+        if(off<32+back)return;
+        pc-=back;src-=back;goto hot;
+    }
     if(!jit_parts[i].width)return;
     /* Pair increments and indirect accumulator reads are common
      * interior operations. Competing for their entry gates churns
      * the cache while they still compile inside longer chains. */
-    enum { ROM_INNER=1, RAM_INNER=2, BOTH=3, FOUR=4, REKEY=8 };
+    enum { ROM_INNER=1, RAM_INNER=2, BOTH=3, FOUR=4 };
     static const uint8_t policy[256]={
         [0x23]=ROM_INNER,[0x2b]=ROM_INNER,[0x1a]=BOTH,
         [0x19]=RAM_INNER,[0xf1]=RAM_INNER,[0x78]=RAM_INNER,[0x13]=RAM_INNER,
@@ -1050,34 +1068,33 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
         [0x2a]=BOTH,[0x3a]=BOTH,[0xb7]=BOTH,[0x1b]=BOTH,
         [0xb8]=BOTH,[0xb9]=BOTH,[0xba]=BOTH,[0xbb]=BOTH,
         [0xbc]=BOTH,[0xbd]=BOTH,[0xbe]=BOTH,[0xbf]=BOTH,
-        [0xe6]=FOUR|REKEY,[0x21]=FOUR|REKEY,[0xfe]=FOUR|REKEY,
+        [0xe6]=FOUR,[0x21]=FOUR,[0xfe]=FOUR,
         [0x3e]=FOUR,[0x11]=FOUR,[0x27]=FOUR,[0x22]=FOUR,[0x32]=FOUR,[0x36]=FOUR
     };
     uint8_t rule=policy[i];
     if(rule & (page<2?ROM_INNER:RAM_INNER))return;
-    unsigned hash=bucket(pc);
+    unsigned hash;
     /* Banked ROM often enters through a short immediate ALU test.
      * A recurring two-byte arithmetic successor helps distinguish
      * it from the many single-instruction uses of the same opcode. */
     if(page<2 && (i&0xc7)==0xc6 && src[2]==0xed &&
        (src[3]==0x42 || src[3]==0x52) && (src[4]&0xc7)==0xc0){
+hot:
+        hash=bucket(pc);
         if(score[hash]<5 || seen[hash]!=src){
             seen[hash]=src;score[hash]=5;link_block(pc,src,0);
         }
         return;
     }
+    hash=bucket(pc);
     if(seen[hash]==src && score[hash]>=5)return;
     /* Only admission is filtered by opcode. Sustained samples of a
      * new address never discard an already translated sibling. */
-    uint8_t *head=jit_ops[i];
-    bool busy=(uintptr_t)head>=(uintptr_t)jit_pool &&
-              (uintptr_t)head<(uintptr_t)jit_pool+sizeof jit_pool;
-    if(seen[hash]!=src || ((!busy || (rule&REKEY)) &&
-                           last_key[i&127]!=hash)){
+    if(seen[hash]!=src || last_key[i&127]!=hash){
         last_key[i&127]=hash;
         seen[hash]=src;score[hash]=1;return;
     }
-    unsigned threshold=(rule&FOUR)?4:(busy && i!=0x79?5:2);
+    unsigned threshold=(rule&FOUR)?4:2;
     if(++score[hash]<threshold)return;
     score[hash]=5;
     link_block(pc,src,0);
