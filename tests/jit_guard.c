@@ -71,9 +71,27 @@ static void decimal_case(unsigned n){
  * Compare four bytes of stack residue and four destination bytes,
  * including a sentinel. Change the tail in place between cases. */
 static unsigned chain_add_pc,chain_pop_pc,copy_exit_pc,ldir_pc,chain_pops,chain_copies;
+static unsigned mapped_copy_pc,index_back_pc,copy_probe,copy_mask;
+static bool live_copy;
 static unsigned push_try_pc,io_send_pc,next_op_pc,push_io,out_iter_pc,out_iterations;
 static unsigned scale_pc,quotient_pc,scaled,divided,leaf_done_pc,leaf_hits;
 static bool stack_testing,after_setup,after_add,after_push;
+/* Source, destination, count. Include overlap in both directions,
+ * crossings within and between banks, wrap, and rewritten opcodes. */
+static const unsigned copy_cases[][3]={
+    {0xc3fe,0x82ff,3},{0x83fe,0xc2fe,3},{0x82fe,0x82ff,3},
+    {0xc300,0xc2ff,3},{0xbffe,0x8300,3},{0x8320,0xbfff,3},
+    {0xfffe,0x8300,3},{0xc330,0x8300,0},{0x8330,0x8300,0x101},
+    {0x8320,0xdc00,3},{0x8320,0xdc02,3},{0x8320,0xdbff,3},
+    /* Each setup variant must pass the right count, source and
+     * destination to LDIR, including when the copy guard declines. */
+    {0xc3fe,0x82ff,3},{0x82fe,0x82ff,3},{0xc301,0xc2ff,3},
+    {0xbffe,0x82ff,3},{0x8300,0xbfff,3},{0xfffe,0x82ff,3},
+    {0x8320,0xdc12,3},{0x8320,0xdc13,3},{0x8320,0xdc1c,3}
+};
+static unsigned physical(unsigned a){
+    return mem_peek_long(rdbase+3*(a>>14))+(a&16383);
+}
 static void stack_case(unsigned n){
     static const unsigned limits[]={
         16,20,21,22,27,28,31,32,37,38,41,42,43,48,49,58,103,113,193,194,195,214,215,251,252,253,270,330,
@@ -111,7 +129,8 @@ static void stack_case(unsigned n){
         {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76},
         {0xf5,0x11,0,0,0xed,0xa3,0x19,0xf1,0x10,0xf6,0x76}
     };
-    enum { WINDOWS=sizeof limits/sizeof limits[0], TOTAL=sizeof program/sizeof program[0]*WINDOWS*4 };
+    enum { WINDOWS=sizeof limits/sizeof limits[0], PROGRAMS=sizeof program/sizeof program[0],
+           TOTAL=(PROGRAMS+sizeof copy_cases/sizeof copy_cases[0])*WINDOWS*4 };
     if(n>TOTAL){decimal_case(n-TOTAL);return;}
     unsigned ram=mem_peek_long(rdbase+9),data=ram+16384;
     if(n){
@@ -120,16 +139,26 @@ static void stack_case(unsigned n){
         unsigned prior=(n-1)/(4*WINDOWS);
         unsigned base=prior==9 || prior==10?0x1c00:prior==23?0x3ffc:0x3fcc;
         unsigned addr=pair<2?ram+base+2*pair:data+0x260+2*(pair-2);
-        if(((prior>=11 && prior<16) || prior>=21) && pair>=2)addr=fb+2*(pair-2);
-        fputc(mem_peek_byte(addr),out);fputc(mem_peek_byte(addr+1),out);
+        if(prior>=PROGRAMS){
+            unsigned at=copy_cases[prior-PROGRAMS][1]+pair*2;
+            fputc(mem_peek_byte(physical(at)),out);
+            fputc(mem_peek_byte(physical(at+1)),out);
+        }else{
+            if(((prior>=11 && prior<16) || prior>=21) && pair>=2)addr=fb+2*(pair-2);
+            fputc(mem_peek_byte(addr),out);fputc(mem_peek_byte(addr+1),out);
+        }
     }
     stack_testing=n<TOTAL;after_setup=after_add=after_push=false;
+    copy_probe=0;live_copy=false;
     if(n==TOTAL){
         fprintf(stderr,"Stack chains POP %u copy %u OUTI %u\n",chain_pops,chain_copies,push_io);
         fprintf(stderr,"Native output iterations %u\n",out_iterations);
         fprintf(stderr,"Scale and divide hits %u %u\n",scaled,divided);
         fprintf(stderr,"Pointer leaf completions %u\n",leaf_hits);
         if(mem_peek_byte(mode)==1 && !leaf_hits)exit(95);
+        /* All three setup variants must reach the native transfer,
+         * not merely produce correct bytes by falling back. */
+        if(mem_peek_byte(mode) && copy_mask!=7)exit(94);
         if(mem_peek_byte(mode) && (!scaled || !divided))exit(96);
         if(mem_peek_byte(mode) && (!chain_pops || !chain_copies || !push_io || !out_iterations))exit(97);
         decimal_case(0);return;
@@ -137,7 +166,8 @@ static void stack_case(unsigned n){
     unsigned kind=n/(4*WINDOWS),budget=limits[(n/4)%WINDOWS];
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
     host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
-    for(unsigned j=0;j<sizeof program[0];j++)mem_poke_byte(ram+0x1c00+j,program[kind][j]);
+    if(kind<PROGRAMS)for(unsigned j=0;j<sizeof program[0];j++)
+        mem_poke_byte(ram+0x1c00+j,program[kind][j]);
     for(unsigned j=0;j<6;j++)mem_poke_byte(ram+0x3fcc+j,0xbd+j);
     for(unsigned j=0;j<4;j++){
         mem_poke_byte(data+0x370+j,0xaa+j);
@@ -146,7 +176,26 @@ static void stack_case(unsigned n){
     static const unsigned words[]={0x825b,3,3,2,0x102,0xff};
     for(unsigned j=0;j<6;j++)native_word(data+0x500+j*2,words[j]);
     unsigned char state[52]={0,0xdc,0xd0,0xff,0x23,0x95,0x02,0x18,0x12,0xff,0x83,0x70};
-    if(kind==20){
+    if(kind>=PROGRAMS){
+        const unsigned *v=copy_cases[kind-PROGRAMS];
+        if(kind-PROGRAMS>=12)copy_probe=1+(kind-PROGRAMS-12);
+        for(unsigned j=0;j<8;j++)mem_poke_byte(physical(v[1]+j),0x50+j);
+        for(unsigned j=0;j<8 && v[0]+j<=65535;j++)
+            mem_poke_byte(physical(v[0]+j),v[1]>=0xdbff?0x76:0xa1+j);
+        if(kind-PROGRAMS<12){
+            mem_poke_byte(ram+0x1c00,0xed);mem_poke_byte(ram+0x1c01,0xb0);
+            mem_poke_byte(ram+0x1c02,0x76);
+            state[6]=v[2]>>8;state[7]=v[2];
+        }else{
+            unsigned shape=(kind-PROGRAMS)%3;
+            for(unsigned j=0;j<sizeof program[0];j++)
+                mem_poke_byte(ram+0x1c00+j,program[shape][j]);
+            mem_poke_byte(data+0x500,v[1]-5);
+            mem_poke_byte(data+0x501,(v[1]-5)>>8);
+        }
+        state[8]=v[1]>>8;state[9]=v[1];
+        state[10]=v[0]>>8;state[11]=v[0];
+    }else if(kind==20){
         /* The callee begins two instructions into an eight-DEC ladder.
          * Test the actual CALL target, the return word and short slices. */
         unsigned rom=mem_peek_long(rdbase);
@@ -515,8 +564,15 @@ void observe_jit(unsigned pc){
             if(pc==io_send_pc && after_push)push_io++;
             if(pc==chain_add_pc)after_add=true;
             if(pc==chain_pop_pc && after_add)chain_pops++;
+            /* A scalar retry may do the remainder natively after
+             * crossing a bank. Check only the original fused attempt. */
+            if(pc==mapped_copy_pc && live_copy && copy_probe){
+                if(copy_probe>3)exit(93);
+                copy_mask|=1u<<(copy_probe-1);
+            }
+            if(pc==index_back_pc || pc==next_op_pc)live_copy=false;
             if(pc==copy_exit_pc)after_setup=true;
-            if(pc==ldir_pc && after_setup){chain_copies++;after_setup=false;}
+            if(pc==ldir_pc && after_setup){chain_copies++;after_setup=false;live_copy=true;}
         }
         if(pc==stride_pc)stride_hits++;
         if(pc==stride_entry_pc)stride_entries++;
@@ -583,7 +639,9 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"chain_add"))chain_add_pc=addr;
         if(!strcmp(sym,"restore_plain"))chain_pop_pc=addr;
         if(!strcmp(sym,"copy_exit"))copy_exit_pc=addr;
-        if(!strcmp(sym,"short_ldir"))ldir_pc=addr;
+        if(!strcmp(sym,"ldir_live"))ldir_pc=addr;
+        if(!strcmp(sym,"ldir_src"))mapped_copy_pc=addr;
+        if(!strcmp(sym,"index_back"))index_back_pc=addr;
         if(!strcmp(sym,"_jit_stride"))stride_pc=addr;
         if(!strcmp(sym,"stride_enter"))stride_entry_pc=addr;
         if(!strcmp(sym,"stride_next"))stride_next_pc=addr;

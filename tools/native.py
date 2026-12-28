@@ -304,27 +304,50 @@ def native(emit):
 
 
 def short_ldir(emit,load):
-    # Complete ED B0 in the dispatcher. Both spans must be directly mapped,
-    # within one 256-byte region each. Reject possible code aliases by 16K
-    # offset, including a prefix in the previous region. LDIR preserves
-    # overlapping forward-copy semantics. Nothing commits until guards pass.
-    emit('short_ldir:', 'ld a,(ix+6)','or a','jp nz,index_back',
-         'ld a,(ix+7)','or a','jp z,index_back','ld e,a',
-         'add a,(ix+11)','jp c,index_back','ld a,e','add a,(ix+9)','jp c,index_back',
+    # Entry with PC past ED B0. Setup blocks already have destination
+    # and count in DE and HL. Upper bytes are lookahead, never pointers.
+    # Standalone block transfers have no live setup to preserve. Let
+    # the bulk handler take long, unbounded and crossing copies early,
+    # before loading the endpoint registers or changing JIT sampling.
+    emit('short_ldir:','ld a,(ix+6)','or a','jp nz,index_back',
+         'ld h,a','ld a,(ix+7)','or a','jp z,index_back','ld l,a',
+         'add a,(ix+11)','jp c,index_back','ld a,l','add a,(ix+9)','jp c,index_back',
          'ld a,b','sub (ix+8)','and $3F','cp 2','jp c,index_back',
-         'ld hl,21','ld h,e','mlt hl','lea de,iy','add hl,de','jp c,index_back')
+         'bit 7,(ix+8)','jp z,index_back','bit 7,(ix+10)','jp z,index_back')
+    load(1,short=True)
+    emit('jr ldir_time',
+         'ldir_live:', 'ld a,h','or a','jp nz,ldir_miss',
+         'ld a,l','or a','jp z,ldir_miss',
+         # A transfer can cover two 256-byte regions. Protect ED B0,
+         # including an opcode in the preceding region and aliased RAM.
+         'ld a,b','sub d','and $3F','cp 3','jp c,ldir_miss',
+         'bit 7,d','jp z,ldir_miss','bit 7,(ix+10)','jp z,ldir_miss',
+         'ld a,e','add a,l','jr nc,ldir_source_check',
+         'ld a,d','and $3F','cp $3F','jp z,ldir_miss',
+         'ldir_source_check:', 'ld a,(ix+11)','add a,l','jr nc,ldir_time',
+         'ld a,(ix+10)','and $3F','cp $3F','jp z,ldir_miss',
+         'ldir_time:', 'push bc','ld bc,0','ld c,l','push de',
+         'ld h,21','mlt hl','lea de,iy','add hl,de','jp c,ldir_abort',
+         # Recover the destination as a zero-extended address and keep
+         # the original word on the stack for the failure exits below.
+         'pop hl','push hl','ld de,0','ld d,h','ld e,l',
+         'bit 6,d','ld hl,(_fast_write_bias+6)','jr z,ldir_dst',
+         'ld hl,(_fast_write_bias+9)','ldir_dst:',
+         'ld a,h','or l','jr z,ldir_abort','add hl,de','push hl')
     load(2)
-    emit('bit 7,d','jp z,index_back','bit 6,d','ld hl,(_fast_read_bias+6)',
-         'jr z,ldir_src','ld hl,(_fast_read_bias+9)','ldir_src:',
-         'ld a,h','or l','jp z,index_back','add hl,de','push hl')
-    load(1)
-    emit('bit 7,d','jp z,ldir_abort','bit 6,d','ld hl,(_fast_write_bias+6)',
-         'jr z,ldir_dst','ld hl,(_fast_write_bias+9)','ldir_dst:',
-         'ld a,h','or l','jp z,ldir_abort','add hl,de','ex de,hl','pop hl',
-         'push bc','ld bc,0','ld c,(ix+7)','ldir','pop bc','dec de','ld a,(de)',
+    emit('bit 6,d','ld hl,(_fast_read_bias+6)','jr z,ldir_src',
+         'ld hl,(_fast_read_bias+9)','ldir_src:',
+         'ld a,h','or l','jr z,ldir_unmap','add hl,de',
+         # Both mappings are now valid. Commit each endpoint once.
+         'ex de,hl','add.sis hl,bc','ld (ix+10),h','ld (ix+11),l',
+         'ex de,hl','pop de','ex (sp),hl','add.sis hl,bc',
+         'ld (ix+8),h','ld (ix+9),l','pop hl',
+         'ld a,c','ldir','pop bc','ld h,a','dec de','ld a,(de)',
          'add a,(ix+4)','ld d,a','and 2','rlca','rlca','rlca','rlca','ld e,a',
          'ld a,d','and 8','or e','ld e,a','ld a,(ix+5)','and $C1','or e','ld (ix+5),a',
-         'ld a,(ix+7)','ld h,a','add a,a','add a,(ix+27)','ld (ix+27),a',
-         'ld a,h','add a,(ix+9)','ld (ix+9),a','ld a,h','add a,(ix+11)','ld (ix+11),a',
-         'ld (ix+7),0','ld a,h','ld hl,21','ld h,a','mlt hl','ld de,-5','add hl,de',
-         'ex de,hl','add iy,de','jp next_op','ldir_abort:', 'pop hl','jp index_back')
+         'ld a,h','add a,a','add a,(ix+27)','ld (ix+27),a',
+         'xor a','ld (ix+6),a','ld (ix+7),a','ld a,h','ld hl,21','ld h,a','mlt hl',
+         'ld de,-5','add hl,de','ex de,hl','add iy,de','jp next_op',
+         'ldir_unmap:', 'pop hl','ldir_abort:', 'pop de','ld h,b','ld l,c','pop bc',
+         'ldir_miss:', 'ld (ix+6),h','ld (ix+7),l','ld (ix+8),d','ld (ix+9),e',
+         'jp index_back')

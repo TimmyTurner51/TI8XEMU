@@ -65,10 +65,10 @@ def emit_blocks(emit,load,save,flags):
     # one of three common ways to set up HL, DE and BC for a block copy.
     # The immediate pointers are read only after all opcode guards pass.
     # Code, input words and the pushed words occupy disjoint offsets even
-    # when two slots alias. No assumptions about the next instruction.
+    # when two slots alias. Require enough budget to start the copy.
     emit('copy_try:', 'ld a,b','sub $C1','cp $2E','jp nc,copy_plain',
          'ld a,(ix+3)','cp $F1','jp c,copy_plain',
-         'push hl','lea hl,iy','ld de,193','add hl,de','jp c,copy_restore',
+         'push hl','lea hl,iy','ld de,194','add hl,de','jp c,copy_restore',
          'ld hl,(_fast_read_bias+6)','ld a,h','or l','jp z,copy_restore',
          'ld hl,(_fast_write_bias+9)','ld a,h','or l','jp z,copy_restore',
          'pop hl','push iy','push hl','pop iy')
@@ -91,52 +91,63 @@ def emit_blocks(emit,load,save,flags):
             elif t is not None:
                 emit(f'ld a,(iy+{i})',f'cp {t}',f'{branch} nz,copy_reject')
             i+=1
+    # Every accepted setup now includes ED B0. Make the two-byte
+    # lookahead part of the same code validation as the stack operations.
+    # BC holds slot 2's mapping bias until all indirect operands are read.
+    def word(off):
+        emit('ld hl,0',f'ld l,(iy+{off})',f'ld h,(iy+{off+1})',
+             'add hl,bc','ld hl,(hl)')
+    def begin():
+        emit('push bc','ld bc,(_fast_read_bias+6)')
+    def retire(size,ticks,refresh):
+        # DE = destination and HL = count, low 16 bits only. No write
+        # to guest registers until either copy completion or a miss.
+        emit('pop bc','pop iy','push hl',f'ld hl,{size-1}',
+             'exx',f'ld a,{refresh}','add a,d','ld d,a',
+             f'ld c,{ticks}','add iy,bc','exx','jp copy_exit')
     verify([0xed,0x5b,'@',None,0x19],4)
     verify(['@'],2)
-    emit('ld a,(iy+9)','cp $ED','jp z,copy_length')
-    verify([0x11,None,None,0x19],9)
+    emit('ld a,(iy+9)','cp $ED','jp z,copy_length','cp $11','jr nz,copy_reject')
+    verify([0x19],12)
     emit('ld a,(iy+13)','cp $ED','jr z,copy_word')
-    verify([1,None,None,0xeb,0xe1],13)
-    emit('call copy_address','ld de,(iy+14)','ld (ix+7),e','ld (ix+6),d',
-         'pop iy','ld hl,17','ld de,103','ld a,10','jp copy_exit',
-         'copy_reject:', 'push iy','pop hl','pop iy','jp copy_plain',
+    verify([1,None,None,0xeb,0xe1,0xed,0xb0],13)
+    begin()
+    emit('call copy_address','ld hl,(iy+14)')
+    retire(20,103,10)
+    emit('copy_reject:', 'push iy','pop hl','pop iy','jp copy_plain',
          'copy_word:')
-    verify([0x4b,'@',None,0xeb,0xe1],14)
-    emit('call copy_address','ld de,(iy+15)','call load_word',
-         'ld (ix+7),e','ld (ix+6),d','pop iy','ld hl,18','ld de,113','ld a,11','jp copy_exit',
-         'copy_length:')
-    verify([0x5b,'@',None,0x19,0xe5,0x2a,'@',None,0xed,0x5b,'@',None,0xb7,0xed,0x52,0xd1,0xe3,0xc1],10)
-    emit('call copy_sum','push hl','ld de,(iy+11)','call load_word',
-         'pop hl','add.sis hl,de')
-    save(1,'hl')
-    emit('push hl','ld de,(iy+16)','call load_word','push de',
-         'ld de,(iy+20)','call load_word','pop hl','or a','sbc.sis hl,de')
-    save(0,'hl')
-    emit('ld d,h')
+    verify([0x4b,'@',None,0xeb,0xe1,0xed,0xb0],14)
+    begin()
+    emit('call copy_address')
+    word(15)
+    retire(21,113,11)
+    emit('copy_length:')
+    verify([0x5b,'@',None,0x19,0xe5,0x2a,'@',None,0xed,0x5b,'@',None,0xb7,0xed,0x52,0xd1,0xe3,0xc1,0xed,0xb0],10)
+    begin()
+    emit('call copy_sum','push hl')
+    word(11)
+    emit('pop de','add.sis hl,de','push hl')
+    word(16)
+    emit('push hl')
+    word(20)
+    emit('ex de,hl','pop hl','or a','sbc.sis hl,de','ld d,h','push hl')
     flags('d')
-    emit('call stack_slot','ld a,(ix+6)',
-         'ld (hl),a','dec hl','ld a,(ix+7)','ld (hl),a','pop de',
-         'dec hl','ld (hl),d','dec hl','ld (hl),e',
-         'pop iy','ld hl,27','ld de,194','ld a,18','copy_exit:',
-         'add a,(ix+27)','ld (ix+27),a','add hl,bc','ld c,l','ld b,h','add iy,de',
-         # Setup has retired. Tail-enter the existing guarded block
-         # copy with PC already advanced past ED B0. The setup checks
-         # guarantee mapped slot 3 code well away from the stack.
-         'jp c,finished','ld hl,(_fast_read_bias+9)','add hl,bc',
-         'ld hl,(hl)','ld de,$B0ED','or a','sbc.sis hl,de',
-         'jp nz,next_op','inc bc','inc bc','jp short_ldir',
+    emit('call stack_slot','pop bc','pop de',
+         'ld (hl),b','dec hl','ld (hl),c','dec hl','ld (hl),d','dec hl','ld (hl),e',
+         'push bc','pop hl')
+    retire(30,194,18)
+    emit('copy_exit:', 'add hl,bc','ld c,l','ld b,h','pop hl','jp ldir_live',
          'copy_restore:', 'pop hl','jp copy_plain',
-         # All operands lie below AF00 in direct RAM. Only the low
-         # word of the ADL load participates in .sis arithmetic.
-         'load_word:', 'ld hl,0','ld h,d','ld l,e','ld de,(_fast_read_bias+6)',
-         'add hl,de','ld de,(hl)','ret',
-         'copy_sum:', 'ld de,(iy+2)','call load_word','push de',
-         'ld de,(iy+6)','call load_word','pop hl','add.sis hl,de','ret',
+         'copy_sum:')
+    word(2)
+    emit('push hl')
+    word(6)
+    emit('pop de','add.sis hl,de','ret',
          'stack_slot:', 'ld hl,(_fast_write_bias+9)','ld de,0','ld d,(ix+3)','ld e,(ix+2)',
          'add hl,de','dec hl','ret',
-         'copy_address:', 'call copy_sum','ld de,(iy+10)','add.sis hl,de')
-    save(1,'hl')
-    emit('call add16_flags','call stack_slot','ld a,(ix+10)','ld (hl),a','dec hl','ld a,(ix+11)','ld (hl),a','ret')
+         'copy_address:', 'call stack_slot','ld a,(ix+10)','ld (hl),a',
+         'dec hl','ld a,(ix+11)','ld (hl),a','call copy_sum',
+         'ld de,(iy+10)','add.sis hl,de','call add16_flags','ex de,hl','ret')
 
 
 def divide(emit,load,save,flags):
