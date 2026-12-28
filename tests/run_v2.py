@@ -1,0 +1,258 @@
+"""Run native loop fixtures on a disposable CEmu instance. See tests/jit_v2.md."""
+import argparse
+import csv
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import jit_v2 as jit
+
+CASES = {
+    "byte_alu": (bytes.fromhex("81 aa 83 91 ac 85 ab 82"), 45),
+    "carry": (jit.CARRY, 43),
+    "pairs": (bytes.fromhex("19 13 19 7c ad"), 49),
+    "memory": (jit.STREAM, 43),
+    "split": (jit.STREAM, 43),
+    "loop": (b"\x81", 17),
+}
+EMPTY = b"\xa5" * 514
+COUNTS = (*range(1, 17), 32, 64, 128, 256)
+SEEDS = (0, 1, 43, 127, 128, 201, 255)
+
+
+def reference(name, state, source, n, size):
+    r = bytearray(state)
+    dest = bytearray(EMPTY)
+    a, c = r[4], r[7]
+    de, hl = int.from_bytes(r[8:10], "big"), int.from_bytes(r[10:12], "big")
+    for i in range(n):
+        if name == "byte_alu":
+            a = (((((a+c) & 255) ^ (de >> 8)) + de - c) & 255) ^ (hl >> 8)
+            x, y = ((a+hl) & 255) ^ (de & 255), de >> 8
+        elif name == "loop":
+            x, y = a, c
+        elif name == "carry":
+            total = hl + de
+            a = (a+c+(total >> 16)) & 255
+            total = (total & 65535) + de
+            x, y, carry = a, c, total >> 16
+            hl = total & 65535
+        elif name == "pairs":
+            hl = (hl+2*de+1) & 65535
+            de = (de+1) & 65535
+            a = (hl >> 8) ^ (hl & 255)
+        else:
+            a = source[hl-0x8200] ^ c
+            dest[1+de-0xc200] = a
+            hl += 1
+            de += 1
+        if name in ("byte_alu", "loop", "carry"):
+            result = x+y+(carry if name == "carry" else 0)
+            a = result & 255
+            f = (result > 255) | ((x ^ y ^ a) & 16) | ((~(x ^ y) & (x ^ a) & 128) >> 5)
+        else:
+            f = 4 if bin(a).count("1") % 2 == 0 else 0
+    r[0], r[4], r[5], r[6] = size, a, f | (a & 0xa8) | (64 if not a else 0), 0
+    r[6] = (state[6]-n) & 255
+    if r[6]:
+        r[0] = 0
+    r[8:12] = de.to_bytes(2, "big") + hl.to_bytes(2, "big")
+    r[27] = (r[27] & 128) | ((r[27] + n*(size-1)) & 127)
+    return bytes(r), bytes(dest)
+
+
+def vectors(sy):
+    for name, (body, cost) in CASES.items():
+        guest = body + bytes((16, 254-len(body)))
+        split = name == "split"
+        stream = body == jit.STREAM
+        dst = jit.DEST + (0x10000 if split else 0)
+        runs = [(n, False) for n in COUNTS] + [(n, True) for n in (1, 4, 8, 16)]
+        for n, partial in runs:
+            ticks = cost*n - (0 if partial else 5)
+            variants = [("fixed", 1)] + [(m, u) for u in (1, 8) if n % u == 0 for m in jit.MODES]
+            # Prime the fixed dispatcher's page patches once per mapping
+            # before recording steady-state calls. Verify the warmup too.
+            for mode, unroll in variants:
+                index = ("fixed", *jit.MODES).index(mode)
+                block = jit.compile_loop(guest, n, mode if index else "adl", sy, split, unroll, partial)
+                if block.ticks != ticks or block.instructions != n*(len(body)+1):
+                    raise ValueError("incorrect guest accounting")
+                code = block.code if index else b""
+                for seed in SEEDS:
+                    state = bytearray(52)
+                    initial_b = n+1+(seed % (256-n)) if partial else n
+                    if partial and seed == 255:
+                        initial_b = 256
+                    state[:12] = bytes((0, 0xd9, 0xd0, 0xff, seed, seed ^ 0x55, initial_b & 255,
+                                        seed ^ 0x85, 0xc2 if stream else seed, seed,
+                                        0x82 if stream else (seed*97+13) & 255, 255-seed))
+                    state[27] = seed ^ 0xf9
+                    source = bytes((i*53 + i//101 + seed) & 255 for i in range(512))
+                    expected, dest = reference(name, state, source, n, len(guest))
+                    tests = ["hit"]
+                    if not index and seed == SEEDS[0]:
+                        tests.insert(0, "warm")
+                    if index and seed == 43:
+                        tests += ["spare", "deadline", "zero", "expired", "pc", "count", "smc", "code"]
+                        if stream:
+                            tests += ["read", "write", "hl", "de"]
+                    for test in tests:
+                        initial = state.copy()
+                        mutation = {"smc": 1, "write": 2, "code": 3, "read": 4}.get(test, 0)
+                        for problem, offset in (("pc", 0), ("count", 6), ("hl", 10), ("de", 8)):
+                            if test == problem:
+                                initial[offset] ^= 1
+                        if partial and test == "count":
+                            initial[6] = n
+                        budget = ticks + {"deadline": -1, "spare": 7}.get(test, 0)
+                        if test in ("zero", "expired"):
+                            budget = 0 if test == "zero" else 0xffffff
+                        line = (f"{index} {block.begin} {block.end} {dst} {budget} "
+                                f"{len(guest)} {len(code)} {mutation} {initial.hex()} "
+                                f"{guest.hex()} {code.hex()} {source.hex()}\n")
+                        hit = test in ("hit", "spare", "warm")
+                        checks = (expected if hit else initial, source, dest if hit else EMPTY, EMPTY)
+                        heads = n//unroll if index and hit else 0
+                        starts = n*len(body)+heads if heads else 0
+                        if heads and unroll == n and n > 1:
+                            starts -= 1
+                        metrics = (heads, starts, starts if mode == "z80" else 0,
+                                   block.short_ops if heads else 0,
+                                   2*n if heads and mode == "z80" and split else 0,
+                                   ((ticks if hit else 0)-budget) & 0xffffff)
+                        yield (name, n, mode, unroll, partial, seed, test), line, metrics, checks, ticks, len(code)
+
+
+
+def resume_vectors(sy):
+    """One CE state and one pair of RAM pages across successive calls."""
+    for name, (body, cost) in CASES.items():
+        guest = body + bytes((16, 254-len(body)))
+        split = name == "split"
+        dst = jit.DEST + (0x10000 if split else 0)
+        state = bytearray(52)
+        state[:12] = bytes.fromhex("00 d9 d0 ff 5e b7 25 cf c2 23 82 78")
+        state[27] = 0xf8
+        source = bytes((i*97) & 255 for i in range(512))
+        done = 0
+        for want in (8, 2, 1, 4, 16, 6):
+            partial = done+want < 37
+            ticks = cost*want - (0 if partial else 5)
+            plan = jit.plan_loop(guest, 37-done, ticks, sy, split)
+            if not plan or plan[2] != want or plan[0].ticks != ticks:
+                raise ValueError("bad slice plan")
+            block, mode, n, u = plan
+            index = jit.MODES.index(mode)+1
+            mutation = 5 if done else 0
+            line = (f"{index} {block.begin} {block.end} {dst} {ticks} {len(guest)} "
+                    f"{len(block.code)} {mutation} ")
+            if not done:
+                line += f"{state.hex()} {guest.hex()} "
+            line += block.code.hex()
+            if not done:
+                line += " " + source.hex()
+            done += n
+            expected, dest = reference(name, state, source, done, len(guest))
+            heads = n//u
+            starts = n*len(body) + heads - int(n == u and u > 1)
+            metrics = (heads, starts, starts if mode == "z80" else 0,
+                       block.short_ops, 0, 0)
+            key = (name, n, mode, u, partial, done, "resume")
+            yield key, line+"\n", metrics, (expected, source, dest, EMPTY), ticks, len(block.code)
+
+
+def verify(v, line, i):
+    key, _, metrics, checks, ticks, size = v
+    fields = line.split()
+    if len(fields) != 13 or int(fields[0]) != i:
+        raise ValueError(f"{key}: bad output")
+    total, body = map(int, fields[1:3])
+    actual = tuple(map(int, fields[3:9]))
+    if actual != metrics or not (0 <= body < total) or bool(body) != bool(metrics[0]):
+        raise ValueError(f"{key}: {actual} != {metrics}, cycles {body}/{total}")
+    for j, (want, value) in enumerate(zip(checks, fields[9:])):
+        got = bytearray.fromhex(value)
+        if j == 0 and (metrics[0] or key[2] == 'fixed'):  # model z80_run restoring R bit 7
+            got[27] = (got[27] & 127) | (want[27] & 128)
+        if got != want:
+            diff = [(k, hex(a), hex(b)) for k, (a, b) in enumerate(zip(got, want)) if a != b]
+            raise ValueError(f"{key}: field {j} (offset, actual, expected) {diff[:6]}")
+    return total, body
+
+
+def run(core, image, symbols, tmp):
+    source = (core / "cpu.c").read_text().replace("if (r->PC == watch_pc) sample_guest();", "")
+    marker = "/* fetch opcode */"
+    if source.count(marker) != 1:
+        raise ValueError("CEmu fetch site missing or ambiguous")
+    (tmp / "cpu.c").write_text(source.replace(marker, "extern void v2_observe(void);\n"
+                                             "            v2_observe();\n            " + marker))
+    runner = tmp / "run"
+    subprocess.run(["gcc", "-O2", "-I", core, Path(__file__).with_name("jit_v2.c"),
+                    tmp / "cpu.c", core / "libcemucore.a", "-lm", "-o", runner], check=True)
+    sy = {k: int(v, 16) for k, v in re.findall(r"^(\S+)\s+= ([0-9a-fA-F]+)\s*$",
+                                                symbols.read_text(), re.M)}
+    for bad, n, u in [("8910fd", 1, 1), ("d310fd", 1, 1), ("8110fc", 4, 1), ("1910fd", 8, 1),
+                      ("1210fd", 1, 1), ("8110fd", 0, 1), ("8110fd", 7, 8),
+                      ("19"*20+"8110e9", 16, 8)]:
+        try:
+            jit.compile_loop(bytes.fromhex(bad), n, "adl", sy, unroll=u)
+        except ValueError:
+            continue
+        raise ValueError("compiler should reject " + bad)
+    if jit.plan_loop(b"\x81\x10\xfd", 0, 16, sy) is not None:
+        raise ValueError("plan exceeded deadline")
+    cases = list(vectors(sy)) + list(resume_vectors(sy))
+    proc = subprocess.run([runner, image, symbols], text=True, stdout=subprocess.PIPE, timeout=90,
+                          input="".join(f"{i} {v[1]}" for i, v in enumerate(cases)))
+    lines = proc.stdout.splitlines()
+    if proc.returncode or len(lines) != len(cases):
+        k = min(len(lines), len(cases)-1)
+        raise RuntimeError(f"CEmu returned {proc.returncode} near {cases[k][0]} ({len(lines)} rows)")
+    groups = {}
+    misses = 0
+    for i, (v, line) in enumerate(zip(cases, lines)):
+        total, body = verify(v, line, i)
+        key, _, metrics, _, ticks, size = v
+        if key[-1] == "hit":
+            groups.setdefault((*key[:5], ticks, size, *metrics[:5]), []).append((total, body))
+        elif key[-1] not in ("spare", "warm", "resume"):
+            misses += 1
+    print(f"{len(cases)} checks passed, including {misses} guard misses")
+    return groups
+
+
+def report(groups, out):
+    fixed = {}
+    print("256 trips  mode   total    body   full_MHz  body_MHz")
+    with out.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow("kernel n mode unroll partial ticks bytes heads starts short_mode sis lil samples "
+                        "min_cycles max_cycles cycles body_cycles full_MHz body_MHz vs_fixed".split())
+        for key, samples in groups.items():
+            name, n, mode, u, partial, ticks = key[:6]
+            totals, bodies = zip(*samples)
+            total, body = median(totals), median(bodies)
+            if mode == "fixed":
+                fixed[name, n, partial] = total
+            speed = round(48*ticks/total, 3)
+            hot = round(48*ticks/body, 3) if body else ""
+            writer.writerow((*key, len(samples), min(totals), max(totals), total, body, speed,
+                             hot, round(fixed[name, n, partial]/total, 2)))
+            if n == 256:
+                print(f"{name:9} {mode:5} x{u} {total:7} {body:6} {speed:7} {hot}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for arg in ("core", "image", "symbols"):
+        p.add_argument(arg, type=Path)
+    p.add_argument("--out", type=Path, default=Path("jit-v2.csv"))
+    args = p.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        report(run(args.core, args.image, args.symbols, Path(folder)), args.out)
