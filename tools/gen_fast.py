@@ -1,5 +1,7 @@
 """Generate the CE's fixed native opcode handlers. No guest bytes are executable."""
 from pathlib import Path
+import hotpaths
+paths=hotpaths.selected()
 from extended import extras
 from bank import bank_gates
 from blocks import blocks, prefix
@@ -517,7 +519,10 @@ for op in range(256):
             emit('inc hl','ld a,(hl)','dec hl','cp $87','jp z,mul_try',
                  'cp $17','jp z,divide_try','cp $19','jr nz,mul_plain',
                  'inc hl','inc hl','ld a,(hl)','cp $29','jr nz,mul_plain',
-                 'lea hl,iy','ld de,32','add hl,de','jp nc,scale_add','mul_plain:')
+                 *(['push hl'] if 'scale_store' in paths else []),
+                 'lea hl,iy','ld de,32','add hl,de',
+                 *(['pop hl','jp nc,scale_try'] if 'scale_store' in paths else ['jp nc,scale_add']),
+                 'mul_plain:')
         load(2,'hl',short=True)
         if p==2:
             emit('add.sis hl,hl')
@@ -750,9 +755,8 @@ for op in range(256):
                  'pop hl','jp done_23',
                  'fd_back:','exx','pop hl','jp cb_back',
                  'fd_test:','exx','ld (ix+24),e','ld (ix+25),d',
-                 'and (hl)','jr nz,fd_nonzero','ld a,$54','jr fd_flags',
-                 'fd_nonzero:','and $80','or $10',
-                 'fd_flags:','ld l,a','ld a,d','and $28','or l','ld l,a',
+                 'and (hl)','ld l,$54','jr z,fd_flags','and $80','or $10','ld l,a',
+                 'fd_flags:','ld a,d','and $28','or l','ld l,a',
                  'ld a,(ix+5)','and 1','or l','ld (ix+5),a',
                  'ld e,a','pop hl','exx','inc d','ld c,20','add iy,bc','exx','jp c,finished',
                  'ld a,c','sub 4','cp 249','fd_gate:','jp nc,next_op',
@@ -937,7 +941,11 @@ flags('d')
 emit('ld a,(ix+27)','add a,3','ld (ix+27),a','ld de,19','add iy,de',
      'jp nc,next_op','jp finished')
 from fused import emit_blocks, successors
-successors(emit,load,save)
+if 'scale_store' in paths:
+    hotpaths.scale_store(emit,load,save)
+if 'compare_stride' in paths:
+    hotpaths.leaf_body(emit,load,save)
+successors(emit,load,save,paths)
 emit_blocks(emit,load,save,flags)
 for op,handler in [(0xf3,'do_di'),(0xfb,'do_ei'),(0xd3,'op_out'),(0xcb,'do_cb'),(0xed,'do_ed')]:
     table[op]=handler

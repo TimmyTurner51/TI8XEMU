@@ -45,10 +45,11 @@ static unsigned stride_pc,stride_hits,stride_entry_pc,stride_entries,stride_next
  * either side of each retirement, including the long-budget word path.
  * Code at FFFD wraps through slot zero. Only the disposable image changes. */
 static unsigned rotate_pc,rotations,pair_pc,test_pc,branch_pc,mask_pc,pair_hits,test_hits,branch_hits,mask_hits;
+static unsigned stride_body,scale_body,compare_hits,store_hits,inline_pc,inline_hits;
 static void successor_case(unsigned n){
     static const unsigned ticks[]={1,10,11,12,13,14,16,17,18,19,20,21,
                                    25,26,27,28,29,35,36,37,47,256,257,500};
-    static const unsigned char code[][12]={
+    static const unsigned char code[][20]={
         {0x2a,0,0x85,0x11,1,0x80,0x19,0x76},
         {0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0x76},
         {0x2a,0xff,0xbf,0xed,0x5b,0xff,0xff,0x19,0x76},
@@ -67,15 +68,40 @@ static void successor_case(unsigned n){
         {0x17,0x38,2,0x1c,0x68,0x10,0xf9,0x76},
         {0x17,0x38,2,0x1c,0x68,0x10,0xf9,0x76},
         {0x17,0x38,1,0x1c,0x68,0x10,0xf9,0x76},
+        /* Taken, fallthrough, edited suffix and backwards branch.
+         * Then distinct, overlapping, edited and split word operands. */
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0x3,0xb7,0xed,0x42,0x18,0x0,0x76},
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0xfa,0xb7,0xed,0x42,0x18,0x1,0x4,0x76},
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0xfa,0xb7,0xed,0x52,0x18,0x0,0x76},
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0x5,0xb7,0xed,0x42,0x18,0xf2,0x76},
+        {0x29,0x19,0x29,0x22,0x4,0x85,0x29,0xed,0x5b,0x0,0x85,0xb7,0xed,0x52,0x22,0x6,0x85,0x76},
+        {0x29,0x19,0x29,0x22,0x4,0x85,0x29,0xed,0x5b,0x4,0x85,0xb7,0xed,0x52,0x22,0x6,0x85,0x76},
+        {0x29,0x19,0x29,0x22,0x4,0x85,0x29,0xed,0x5b,0x4,0x85,0xb7,0xed,0x42,0x22,0x6,0x85,0x76},
+        {0x29,0x19,0x29,0x22,0x4,0x85,0x29,0xed,0x5b,0xff,0xbf,0xb7,0xed,0x52,0x22,0x6,0x85,0x76},
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0x3,0xb7,0xed,0x42,0x18,0xe9,0x76},
+        {0x19,0x3a,0x0,0x85,0xbe,0x28,0x7,0xe,0x3,0xb7,0xed,0x42,0x18,0xe9,0x76},
         {0x22,0,0x85,0x21,0,0,0x2a,0,0x85,0x76}
     };
     enum { WINDOWS=sizeof ticks/sizeof *ticks, TOTAL=4*WINDOWS*(sizeof code/sizeof *code) };
     if(n){
-        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
-        fputc(mem_peek_byte(counters+4*0x45),out);
-        fputc(mem_peek_byte(counters+4*0x45+1),out);
+        unsigned prev=(n-1)/(4*WINDOWS);
+        int store=prev>=22 && prev<26;
+        for(unsigned j=0;j<(store?46:48);j++)fputc(mem_peek_byte(g+j),out);
+        if(store){
+            unsigned ram=mem_peek_long(rdbase+6);
+            for(unsigned j=4;j<8;j++)fputc(mem_peek_byte(ram+0x500+j),out);
+        }else if(prev==26 || prev==27){
+            unsigned top=mem_peek_long(rdbase+9)+0x3fce;
+            fputc(mem_peek_byte(top),out);
+            fputc(mem_peek_byte(top+1),out);
+        }else{
+            fputc(mem_peek_byte(counters+4*0x45),out);
+            fputc(mem_peek_byte(counters+4*0x45+1),out);
+        }
     }
     if(n==TOTAL){
+        fprintf(stderr,"Profile paths inline rejects %u store %u inline %u\n",compare_hits,store_hits,inline_hits);
+        if(mem_peek_byte(mode) && ((inline_pc && !inline_hits)||(stride_body && !compare_hits)||(scale_body && !store_hits)))exit(89);
         fprintf(stderr,"Successors %u cases, word %u test %u branch %u mask %u rotate %u\n",
                 TOTAL,pair_hits,test_hits,branch_hits,mask_hits,rotations);
         if(mem_peek_byte(mode) && (!rotations || !pair_hits || !test_hits || !branch_hits || !mask_hits))exit(91);
@@ -99,7 +125,7 @@ static void successor_case(unsigned n){
     native_word(counters+4*0x45,0xff);
     unsigned char state[52]={pc,pc>>8,0xd0,0xff,0x77,0xf1,0x5e,0xfe,3,1,0x85,2};
     mem_poke_byte(ram+0x803,0xa8);
-    if(kind==18){
+    if(kind==28){
         /* Alternate RAM pages, including a read-only window and a
          * null fast bias. A stale cached pointer gives the wrong HL. */
         unsigned other=mem_peek_long(rdbase+9);
@@ -111,6 +137,24 @@ static void successor_case(unsigned n){
         mem_poke_byte(page+0x500,variant+1);
         mem_poke_byte(page+0x501,0x61);
         mem_poke_byte((page==other?other+0x4000:other)+0x500,0xa3);
+    }else if(kind>=18){
+        if(kind!=18)mem_poke_byte(ram+0x803,0);
+        if(kind>=26){
+            /* An inlineable decrement leaf and a version changed in place.
+             * Observe the abandoned CALL word after the guest RET. */
+            unsigned char head[]={0x7e,0xcd,0x20,0x32,0xe6,0x1f,0xed,0x52,0x76};
+            for(unsigned j=0;j<sizeof head;j++){
+                unsigned a=(pc-9+j)&65535;
+                mem_poke_byte(mem_peek_long(rdbase+3*(a>>14))+(a&16383),head[j]);
+            }
+            for(unsigned j=0;j<7;j++)
+                mem_poke_byte(mem_peek_long(rdbase)+0x3220+j,j==6?0xc9:j==3&&kind==27?0x23:0x2b);
+            unsigned top=mem_peek_long(rdbase+9)+0x3fce;
+            mem_poke_byte(top,0);mem_poke_byte(top+1,0);
+        }else if(kind>=22){
+            for(unsigned j=4;j<8;j++)mem_poke_byte(ram+0x500+j,0x27+j);
+            state[10]=variant==3?0xff:0x81;
+        }
     }else if(kind>=15){
         state[4]=variant==3?0xfe:0xff;
         state[5]=kind==16?0xfe:0xc5;
@@ -660,6 +704,9 @@ void observe_jit(unsigned pc){
 #endif
     if(pc==frame)run_case();
     if(pc==rotate_pc)rotations++;
+    if(inline_pc && pc==inline_pc)inline_hits++;
+    if(stride_body && pc==stride_body)compare_hits++;
+    if(scale_body && pc==scale_body)store_hits++;
     if(pc==pair_pc)pair_hits++;
     if(pc==test_pc)test_hits++;
     if(pc==branch_pc)branch_hits++;
@@ -734,6 +781,9 @@ int main(int argc,char **argv){
     while(fgets(line,sizeof line,map)){
         if(sscanf(line,"%255s = %x",sym,&addr)!=2)continue;
         if(!strcmp(sym,"rotate_loop"))rotate_pc=addr;
+        if(!strcmp(sym,"stride_leaf"))inline_pc=addr;
+        if(!strcmp(sym,"stride_body"))stride_body=addr;
+        if(!strcmp(sym,"scale_body"))scale_body=addr;
         if(!strcmp(sym,"word_pair"))pair_pc=addr;
         if(!strcmp(sym,"add_direct"))test_pc=addr;
         if(!strcmp(sym,"test_direct"))branch_pc=addr;

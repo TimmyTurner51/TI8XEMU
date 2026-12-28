@@ -45,17 +45,10 @@ def bit_branch(emit):
     # BIT 7,H followed by JR Z/NZ. The first four bytes are already
     # available even for a cross-page fetch. Keep the archive-copy
     # candidate (JR Z,+8) available to the existing bulk copier.
-    emit('bit_h7:', 'inc hl','ld a,(hl)','cp $28','jr nz,bit_h_nz',
-         'inc hl','ld a,(hl)','cp 8','jp z,index_back','dec hl','jr bit_h_pair',
-         'bit_h_nz:','cp $20','jp nz,bit_no_loop',
-         'bit_h_pair:', 'push hl','lea hl,iy','ld de,19','add hl,de','pop hl','ld e,$7C','jp c,bit_no_loop',
-         'ld a,(ix+5)','and 1','ld d,a','ld a,(ix+10)','and $A8','or d','or $10',
-         'bit 7,a','jr nz,bit_h_set','or $44','bit_h_set:','ld (ix+5),a',
-         'ld a,(ix+27)','add a,3','ld (ix+27),a','inc.sis bc','inc.sis bc',
-         'ld a,(hl)','and 8','rlca','rlca','rlca','xor (ix+5)','and $40','jr nz,bit_h_skip',
-         'inc hl','ld a,(hl)','ld e,a','add a,a','sbc a,a','ld d,a','ld h,b','ld l,c',
-         'add.sis hl,de','ld b,h','ld c,l','ld de,20','jr bit_h_done',
-         'bit_h_skip:','ld de,15','bit_h_done:','add iy,de','jp nc,next_op','jp finished')
+    # The regular BIT handler already has the right flags and cost.
+    # Give the bulk copier first refusal on JR Z,+8.
+    emit('bit_h7:', 'inc hl','ld a,(hl)','cp $28','jp nz,bit_no_loop',
+         'inc hl','ld a,(hl)','cp 8','jp z,index_back','jp bit_no_loop')
 
 def restore(emit,load,save):
     # POP AF / RET only reads memory. No alias restrictions are needed.

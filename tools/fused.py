@@ -252,7 +252,7 @@ def stride_output(emit,load,save):
     save(2)
     emit('jp next_op')
 
-def successors(emit,load,save):
+def successors(emit,load,save,paths):
     # ADD HL,DE / LD A,(nn) / CP (HL) / JR cc. CP replaces all
     # arithmetic flags. Use ordinary reads, including across slots.
     # Only probe code in the first two banks. Exclude both
@@ -266,12 +266,16 @@ def successors(emit,load,save):
     load(2,'hl',short=True)
     load(1,short=True)
     emit('add.sis hl,de')
-    save(2,'hl')
-    emit('ld de,0','ld d,h','ld e,l','call read','ld e,a',
-         'ld a,(ix+4)','cp e','push af','pop hl','ld a,e','xor l','and $28',
-         'xor l','ld (ix+5),a','pop hl',
-         'inc bc','inc bc','inc bc','inc bc',
-         'exx','inc d','inc d','inc d','ld c,31','add iy,bc','exx','jr test_direct')
+    if 'compare_stride' in paths:
+        from hotpaths import compare_stride
+        compare_stride(emit,save)
+    else:
+        save(2,'hl')
+        emit('ld de,0','ld d,h','ld e,l','call read','ld e,a',
+             'ld a,(ix+4)','cp e','push af','pop hl','ld a,e','xor l','and $28',
+             'xor l','ld (ix+5),a','pop hl',
+             'inc bc','inc bc','inc bc','inc bc',
+             'exx','inc d','inc d','inc d','ld c,31','add iy,bc','exx','jr test_direct')
 
     # A direct IN latch cannot change the mapping or the interrupt
     # line. HL was kept in the main bank during the counter update.

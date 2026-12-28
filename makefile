@@ -60,7 +60,7 @@ src/resident.h: tools/resident.py
 
 $(OBJDIR)/$(SRCDIR)/jit.c.src: src/resident.h
 
-src/fast.asm: tools/gen_fast.py tools/extended.py tools/decimal_ops.py tools/portable.py tools/jit_templates.py tools/t6a04.py tools/blocks.py tools/bank.py tools/native.py tools/fused.py
+src/fast.asm: tools/hotpaths.py tools/hotpaths.json tools/gen_fast.py tools/extended.py tools/decimal_ops.py tools/portable.py tools/jit_templates.py tools/t6a04.py tools/blocks.py tools/bank.py tools/native.py tools/fused.py
 	python tools/gen_fast.py
 
 

@@ -1,0 +1,10 @@
+{
+  "compare_stride": {
+    "entries": 9785,
+    "entry_cycles": 9780142
+  },
+  "scale_store": {
+    "entries": 3077,
+    "entry_cycles": 1528553
+  }
+}

@@ -47,7 +47,7 @@ def run(core, image, symbols, tmp, trace_dir=None, marked_bin=None):
             name = ("interpreter", "jit", "fixed")[mode]
             report(symbols, extra[0], trace_dir / f"{name}.csv", lines)
         data = state.read_bytes()
-        if len(data) != 13406 * 50:
+        if len(data) != 14366 * 50:
             raise ValueError(f"mode {mode} returned {len(data)} bytes")
         if reference is None:
             reference = data
@@ -55,7 +55,7 @@ def run(core, image, symbols, tmp, trace_dir=None, marked_bin=None):
             offset = next(i for i, pair in enumerate(zip(reference, data))
                           if pair[0] != pair[1])
             raise ValueError(f"mode {mode}, case {offset // 50}, byte {offset % 50}")
-    print("13,406 CPU and memory records matched across interpreter, JIT and fixed.")
+    print("14,366 CPU and memory records matched across interpreter, JIT and fixed.")
 
 
 if __name__ == "__main__":
