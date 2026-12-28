@@ -33,7 +33,7 @@ def run(core, image, symbols, tmp):
         state = tmp / f"state{mode}.bin"
         subprocess.run([runner, image, symbols, str(mode), state], check=True)
         data = state.read_bytes()
-        if len(data) != 2366 * 50:
+        if len(data) != 3598 * 50:
             raise ValueError(f"mode {mode} returned {len(data)} bytes")
         if reference is None:
             reference = data
@@ -41,7 +41,7 @@ def run(core, image, symbols, tmp):
             offset = next(i for i, pair in enumerate(zip(reference, data))
                           if pair[0] != pair[1])
             raise ValueError(f"mode {mode}, case {offset // 50}, byte {offset % 50}")
-    print("2,366 CPU and memory records matched across interpreter, JIT and fixed.")
+    print("3,598 CPU and memory records matched across interpreter, JIT and fixed.")
 
 
 if __name__ == "__main__":

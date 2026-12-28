@@ -273,6 +273,12 @@ def end(t):
     times.add(t)
     if op in (0x22,0x2a) and len(table)==op+1:
         emit(f'word_retire_{op}:')
+    if op==0xf5 and len(table)==op+1:
+        # Look ahead after PUSH has written both bytes, including
+        # when the destination aliases the following instruction.
+        emit('inc (ix+27)','ld de,11','add iy,de','jp c,finished',
+             'ld e,$11','jp chain_high')
+        return
     if op==0x11 and len(table)==op+1:
         # HL still points at byte three. A fourth contiguous byte
         # is guaranteed, including the cross-page scratch path.
@@ -626,9 +632,11 @@ for op in range(256):
     elif op&0xcf==0xc5:
         if op==0xc5:emit('inc hl','ld a,(hl)','dec hl','cp $41','jr nz,push_bc_plain',
                          'inc hl','inc hl','ld a,(hl)','dec hl','dec hl','cp $DD','jp z,sprite_try','push_bc_plain:')
-        if op==0xe5:emit('inc hl','ld a,(hl)','dec hl','cp $2A','jp z,copy_try','copy_plain:','ld a,c','cp $0A',f'jp z,gate_{0x2b09}','gate_push:')
+        if op==0xe5:emit('inc hl','ld a,(hl)','dec hl','cp $2A','jp z,copy_try','copy_plain:','bit 7,b','jp nz,ordinary_229','ld a,c','cp $0A',f'jp z,gate_{0x2b09}','gate_push:')
         if op==0xf5:
-            emit('ld a,(_lcd_leaf)','cp c','jp z,leaf_first','leaf_other:',
+            # Neither the display leaves nor the ROM delay and bank
+            # helpers can match when PC+1 is in the upper half.
+            emit('bit 7,b','jp nz,ordinary_245','ld a,(_lcd_leaf)','cp c','jp z,leaf_first','leaf_other:',
                  'ld a,(_lcd_leaf+9)','cp c','jp z,leaf_second','leaf_plain:')
             # PUSH AF / INC HL / DEC HL / POP AF. Match all four bytes
             # and verify the stack is ordinary top-page RAM, code in ROM.

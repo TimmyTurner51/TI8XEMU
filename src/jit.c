@@ -221,13 +221,12 @@ static bool writes(uint8_t v){
 }
 #endif
 static const Part *part(const uint8_t *s){
-    if(*s==0xed && (s[1]==0x42 || s[1]==0x52))
-        return &jit_parts[256+(s[1]>>4)-4];
-    if(*s==0xed){
-        if(s[1]==0x4b)return &jit_parts[258];
-        if(s[1]==0x5b)return &jit_parts[259];
-        if(s[1]==0x7b)return &jit_parts[260];
-    }
+    /* One-based indices follow the five ED templates in descriptors().
+     * A zero entry leaves the prefix on the ordinary dispatch path. */
+    static const uint8_t ed[256]={
+        [0x42]=1,[0x52]=2,[0x4b]=3,[0x5b]=4,[0x7b]=5
+    };
+    if(*s==0xed && ed[s[1]])return &jit_parts[255+ed[s[1]]];
     return &jit_parts[*s];
 }
 /* Resident expressions. Only approved ALU / register operations and typed
@@ -324,13 +323,18 @@ extern uint8_t *jit_ctl[25];
 extern uint8_t jit_read[];
 /* None of the resolved addresses is a host jump destination. */
 static int control_index(uint8_t op){
-    if((op&0xe7)==0x20)return (op>>3)&3;
-    if((op&0xc7)==0xc2)return 4+((op>>3)&7);
-    if((op&0xc7)==0xc4)return 12+((op>>3)&7);
-    if(op==0xc3)return 21;
-    if(op==0xcd)return 22;
-    if(op==0x10)return 23;
-    return -1;
+    /* One-based so the zero-filled entries decode to -1. Index 20
+     * remains reserved in jit_ctl. These tables pack well in the launcher
+     * and avoid re-decoding branch fields on every sampled instruction. */
+    static const uint8_t index[256]={
+        [0x20]=1,[0x28]=2,[0x30]=3,[0x38]=4, /* JR cc */
+        [0xc2]=5,[0xca]=6,[0xd2]=7,[0xda]=8,
+        [0xe2]=9,[0xea]=10,[0xf2]=11,[0xfa]=12, /* JP cc */
+        [0xc4]=13,[0xcc]=14,[0xd4]=15,[0xdc]=16,
+        [0xe4]=17,[0xec]=18,[0xf4]=19,[0xfc]=20, /* CALL cc */
+        [0xc3]=22,[0xcd]=23,[0x10]=24
+    };
+    return (int)index[op]-1;
 }
 /* Only reserve an opcode for the longer handler when its lookahead
  * actually matches. Other occurrences remain safe block boundaries. */
@@ -1034,9 +1038,19 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
     /* Pair increments and indirect accumulator reads are common
      * interior operations. Competing for their entry gates churns
      * the cache while they still compile inside longer chains. */
-    if(page<2 && (i==0x23 || i==0x2b || i==0x1a))return;
-    if(page>=2 && (i==0x1a || i==0x19 || i==0xf1 || i==0x78 || i==0x13 ||
-                   i==0xe5 || i==0xc5 || i==0xf5 || i==0xd5))return;
+    enum { ROM_INNER=1, RAM_INNER=2, BOTH=3, FOUR=4, REKEY=8 };
+    static const uint8_t policy[256]={
+        [0x23]=ROM_INNER,[0x2b]=ROM_INNER,[0x1a]=BOTH,
+        [0x19]=RAM_INNER,[0xf1]=RAM_INNER,[0x78]=RAM_INNER,[0x13]=RAM_INNER,
+        [0xe5]=RAM_INNER,[0xc5]=RAM_INNER,[0xf5]=RAM_INNER,[0xd5]=RAM_INNER,
+        [0x2a]=BOTH,[0x3a]=BOTH,[0xb7]=BOTH,[0x1b]=BOTH,
+        [0xb8]=BOTH,[0xb9]=BOTH,[0xba]=BOTH,[0xbb]=BOTH,
+        [0xbc]=BOTH,[0xbd]=BOTH,[0xbe]=BOTH,[0xbf]=BOTH,
+        [0xe6]=FOUR|REKEY,[0x21]=FOUR|REKEY,[0xfe]=FOUR|REKEY,
+        [0x3e]=FOUR,[0x11]=FOUR,[0x27]=FOUR,[0x22]=FOUR,[0x32]=FOUR,[0x36]=FOUR
+    };
+    uint8_t rule=policy[i];
+    if(rule & (page<2?ROM_INNER:RAM_INNER))return;
     unsigned hash=bucket(pc);
     /* Banked ROM often enters through a short immediate ALU test.
      * A recurring two-byte arithmetic successor helps distinguish
@@ -1048,23 +1062,18 @@ void jit_sample(uint16_t pc,uint16_t sp,int slice){
         }
         return;
     }
-    /* Prefer interior translation of frequent short operations
-     * where dispatch guards otherwise dominate useful hits. */
-    if(i==0x2a || i==0x3a || i==0xb7 || i==0x1b || (i>=0xb8 && i<=0xbf))return;
     if(seen[hash]==src && score[hash]>=5)return;
     /* Only admission is filtered by opcode. Sustained samples of a
      * new address never discard an already translated sibling. */
     uint8_t *head=jit_ops[i];
     bool busy=(uintptr_t)head>=(uintptr_t)jit_pool &&
               (uintptr_t)head<(uintptr_t)jit_pool+sizeof jit_pool;
-    if(seen[hash]!=src || ((!busy || i==0xe6 || i==0x21 || i==0xfe) &&
+    if(seen[hash]!=src || ((!busy || (rule&REKEY)) &&
                            last_key[i&127]!=hash)){
         last_key[i&127]=hash;
         seen[hash]=src;score[hash]=1;return;
     }
-    unsigned threshold=(i==0x3e || i==0x21 || i==0xe6 || i==0x11 || i==0x27 ||
-                        i==0x22 || i==0x32 || i==0x36 || i==0xfe)?4:
-                       busy && i!=0x79?5:2;
+    unsigned threshold=(rule&FOUR)?4:(busy && i!=0x79?5:2);
     if(++score[hash]<threshold)return;
     score[hash]=5;
     link_block(pc,src,0);

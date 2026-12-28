@@ -67,17 +67,80 @@ static void decimal_case(unsigned n){
     checkpoints++;
 }
 
+/* End a slice inside a setup, at its boundary, or during LDIR.
+ * Compare four bytes of stack residue and four destination bytes,
+ * including a sentinel. Change the tail in place between cases. */
+static unsigned chain_add_pc,chain_pop_pc,copy_exit_pc,ldir_pc,chain_pops,chain_copies;
+static unsigned push_try_pc,io_send_pc,next_op_pc,push_io;
+static bool stack_testing,after_setup,after_add,after_push;
+static void stack_case(unsigned n){
+    static const unsigned limits[]={
+        16,20,21,22,27,28,31,32,37,38,41,42,43,48,49,58,103,113,193,194,195,214,215,251,252,253,270,330
+    };
+    static const unsigned char program[][32]={
+        {0xe5,0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0x11,2,0,0x19,1,3,0,0xeb,0xe1,0xed,0xb0,0x76},
+        {0xe5,0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0x11,2,0,0x19,0xed,0x4b,4,0x85,0xeb,0xe1,0xed,0xb0,0x76},
+        {0xe5,0x2a,0,0x85,0xed,0x5b,2,0x85,0x19,0xed,0x5b,6,0x85,0x19,
+         0xe5,0x2a,8,0x85,0xed,0x5b,10,0x85,0xb7,0xed,0x52,0xd1,0xe3,0xc1,0xed,0xb0,0x76},
+        {0xf5,0xed,0x5b,2,0x85,0x19,0xf1,0x76},
+        {0xed,0x5b,2,0x85,0x19,0xf1,0x76},
+        {0xed,0xa3,0x19,0xf1,0x76},
+        {0xf5,0x11,0xff,0x12,0xed,0xa3,0x19,0xf1,0x76},
+        {0xf5,0x11,0xff,0x12,0xed,0x5b,2,0x85,0x19,0xf1,0x76},
+        {0xf5,0x11,0xff,0x12,0x19,0xf1,0x76},
+        /* The push replaces the next operand or the opcode itself. */
+        {0xf5,0x11,0x99,0x30,0xed,0xa3,0x19,0xf1,0x76},
+        {0xf5,0x11,0x99,0x30,0xed,0xa3,0x19,0xf1,0x76}
+    };
+    enum { WINDOWS=sizeof limits/sizeof limits[0], TOTAL=sizeof program/sizeof program[0]*WINDOWS*4 };
+    if(n>TOTAL){decimal_case(n-TOTAL);return;}
+    unsigned ram=mem_peek_long(rdbase+9),data=ram+16384;
+    if(n){
+        for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
+        unsigned pair=(n-1)%4;
+        unsigned base=(n-1)/(4*WINDOWS)>=9?0x1c00:0x3fcc;
+        unsigned addr=pair<2?ram+base+2*pair:data+0x260+2*(pair-2);
+        fputc(mem_peek_byte(addr),out);fputc(mem_peek_byte(addr+1),out);
+    }
+    stack_testing=n<TOTAL;after_setup=after_add=after_push=false;
+    if(n==TOTAL){
+        fprintf(stderr,"Stack chains POP %u copy %u OUTI %u\n",chain_pops,chain_copies,push_io);
+        if(mem_peek_byte(mode) && (!chain_pops || !chain_copies || !push_io))exit(97);
+        decimal_case(0);return;
+    }
+    unsigned kind=n/(4*WINDOWS),budget=limits[(n/4)%WINDOWS];
+    host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
+    host_pointer(write_base+6,data);host_pointer(write_bias+6,data-0x8000);
+    for(unsigned j=0;j<sizeof program[0];j++)mem_poke_byte(ram+0x1c00+j,program[kind][j]);
+    for(unsigned j=0;j<6;j++)mem_poke_byte(ram+0x3fcc+j,0xbd+j);
+    for(unsigned j=0;j<4;j++){
+        mem_poke_byte(data+0x370+j,0xaa+j);
+        mem_poke_byte(data+0x260+j,0x11+j);
+    }
+    static const unsigned words[]={0x825b,3,3,2,0x102,0xff};
+    for(unsigned j=0;j<6;j++)native_word(data+0x500+j*2,words[j]);
+    unsigned char state[52]={0,0xdc,0xd0,0xff,0x23,0x95,0x02,0x18,0x12,0xff,0x83,0x70};
+    if(kind>=9){
+        state[2]=3;state[3]=0xdc;
+        state[5]=kind==9?0x11:0x76;
+    }
+    state[27]=0xfc;state[30]=1;state[34]=255;
+    state[36]=10000-budget;state[37]=(10000-budget)>>8;
+    for(unsigned j=0;j<52;j++)mem_poke_byte(g+j,state[j]);
+    checkpoints++;
+}
+
 /* Vary both the physical RAM backing and the word address, including
  * a split at BFFF. Record both bytes after each guest instruction. */
 static void word_case(unsigned n){
     static const unsigned at[]={0x8000,0x81ff,0xbeff,0xbf00,0xbffe,0xbfff};
     static unsigned low,high;
-    if(n>24){decimal_case(n-24);return;}
+    if(n>24){stack_case(n-24);return;}
     if(n){
         for(unsigned j=0;j<48;j++)fputc(mem_peek_byte(g+j),out);
         fputc(mem_peek_byte(low),out);fputc(mem_peek_byte(high),out);
     }
-    if(n==24){decimal_case(0);return;}
+    if(n==24){stack_case(0);return;}
     unsigned ram=mem_peek_long(rdbase+9),data=ram+(n&1)*16384;
     unsigned addr=at[n/4];
     host_pointer(rdbase+6,data);host_pointer(read_bias+6,data-0x8000);
@@ -385,6 +448,15 @@ void observe_jit(unsigned pc){
                 timed_checks++;
             }
         }
+        if(stack_testing){
+            if(pc==next_op_pc)after_setup=after_add=after_push=false;
+            if(pc==push_try_pc)after_push=true;
+            if(pc==io_send_pc && after_push)push_io++;
+            if(pc==chain_add_pc)after_add=true;
+            if(pc==chain_pop_pc && after_add)chain_pops++;
+            if(pc==copy_exit_pc)after_setup=true;
+            if(pc==ldir_pc && after_setup){chain_copies++;after_setup=false;}
+        }
         if(pc==stride_pc)stride_hits++;
         if(pc==stride_entry_pc)stride_entries++;
         if(pc==stride_next_pc)stride_iterations++;
@@ -431,6 +503,13 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_loop_cache"))cache=addr;
         if(!strcmp(sym,"_g_wrbase"))write_base=addr;
         if(!strcmp(sym,"_fast_write_bias"))write_bias=addr;
+        if(!strcmp(sym,"next_op"))next_op_pc=addr;
+        if(!strcmp(sym,"push_de_try"))push_try_pc=addr;
+        if(!strcmp(sym,"io_send"))io_send_pc=addr;
+        if(!strcmp(sym,"chain_add"))chain_add_pc=addr;
+        if(!strcmp(sym,"restore_plain"))chain_pop_pc=addr;
+        if(!strcmp(sym,"copy_exit"))copy_exit_pc=addr;
+        if(!strcmp(sym,"short_ldir"))ldir_pc=addr;
         if(!strcmp(sym,"_jit_stride"))stride_pc=addr;
         if(!strcmp(sym,"stride_enter"))stride_entry_pc=addr;
         if(!strcmp(sym,"stride_next"))stride_next_pc=addr;
@@ -448,6 +527,7 @@ int main(int argc,char **argv){
         if(!strcmp(sym,"_emu_on_frame"))frame=addr;
     }
     fclose(map);
+    if(!next_op_pc || !push_try_pc || !io_send_pc || !chain_add_pc || !chain_pop_pc || !copy_exit_pc || !ldir_pc)return 4;
     if(!scan_pc || !decimal_pc || !page_ptr)return 4;
     if(!fast_pc || !model_pc || !counters || !latches || !link_data || !key_row)return 4;
     if(!span_pc || !plan_pc || !fb || !prev || !older || !probe || !cache)return 4;

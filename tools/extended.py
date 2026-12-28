@@ -162,7 +162,30 @@ def extras(emit, end, load, save, flags):
     emit('call fast_store','io_done:', 'inc (ix+11)','jr nz,io_hl_ok',
          'inc (ix+10)','io_hl_ok:', 'dec (ix+6)','ld a,$42','jr z,io_flags',
          'ld a,(ix+6)','and $A8','or 2','io_flags:', 'ld (ix+5),a','inc (ix+27)')
-    end(16)
+    # ED block I/O and LD DE,(nn) often feed ADD HL,DE. Fetch
+    # again after I/O, since the bus may have switched banks. Only
+    # inspect the next instruction in the interior of directly mapped high RAM.
+    emit('inc (ix+27)','ld de,16','add iy,de','jp c,finished',
+         'chain_add:','ld e,$19','chain_high:','ld a,b','sub $C0','cp $3F','jp nc,next_op',
+         'ld hl,(_fast_write_bias+9)','ld a,h','or l','jp z,next_op',
+         'add hl,bc','ld a,(hl)','cp e','jp nz,next_op','inc bc',
+         'cp $11','jr z,push_de_try',
+         # POP AF overwrites every ADD flag. Only omit them if POP
+         # will start before the deadline. Keep the normal stack bus.
+         'inc hl','ld a,(hl)','cp $F1','jp nz,op_19',
+         'lea hl,iy','ld de,11','add hl,de','jp c,op_19',
+         'chain_pop:','add iy,de','inc bc','inc (ix+27)')
+    load(2,'hl',short=True)
+    load(1,short=True)
+    emit('add.sis hl,de')
+    save(2,'hl')
+    emit('jp restore_plain',
+         # A preceding PUSH AF has retired. BC now points at the low
+         # immediate. Finish LD DE and check time before the prefix.
+         'push_de_try:','inc hl','ld de,(hl)')
+    save(1)
+    emit('inc bc','inc bc','inc (ix+27)','ld de,10','add iy,de','jp c,finished',
+         'inc hl','inc hl','ld a,(hl)','cp $ED','jp nz,next_op','inc bc','jp do_ed')
 
     emit('do_ed:', 'call fetch','cp $5B','jp z,ed_91','cp $B0','jp z,short_ldir',
          'cp $A0','jp z,ed_160','cp $52','jp z,ed_82','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $4D','jr nz,ed_other',
@@ -229,7 +252,10 @@ def extras(emit, end, load, save, flags):
             emit(f'ed_ld_{op}:','call read16')
             save(p)
             emit('inc (ix+27)',f'ed_ld_end_{op}:')
-            end(20)
+            if op==0x5b:
+                emit('inc (ix+27)','ld de,20','add iy,de','jp nc,chain_add','jp finished')
+            else:
+                end(20)
         else:
             hi,lo = [(6,7),(8,9),(10,11),(3,2)][p]
             emit(f'ld h,(ix+{hi})',f'ld l,(ix+{lo})','jp ed_store16')

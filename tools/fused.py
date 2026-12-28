@@ -67,29 +67,31 @@ def emit_blocks(emit,load,save,flags):
     def verify(seq,off=0):
         # Compare fixed opcode runs as native 24-bit words. Never read
         # beyond the verified span or across a variable guest operand.
+        branch='jp' if off==10 else 'jr'
         i=off
         while i<off+len(seq):
             chunk=seq[i-off:i-off+3]
             if len(chunk)==3 and all(isinstance(v,int) for v in chunk):
                 emit(f'ld hl,(iy+{i})',f'ld de,{int.from_bytes(bytes(chunk),"little")}',
-                     'or a','sbc hl,de','jp nz,copy_reject')
+                     'or a','sbc hl,de',f'{branch} nz,copy_reject')
                 i+=3
                 continue
             t=chunk[0]
             if t=='@':
                 # Word starts in 8000h..AEFFh, never touches the stack.
-                emit(f'ld a,(iy+{i+1})','sub $80','cp $2F','jp nc,copy_reject')
+                emit(f'ld a,(iy+{i+1})','sub $80','cp $2F',f'{branch} nc,copy_reject')
             elif t is not None:
-                emit(f'ld a,(iy+{i})',f'cp {t}','jp nz,copy_reject')
+                emit(f'ld a,(iy+{i})',f'cp {t}',f'{branch} nz,copy_reject')
             i+=1
     verify([0xed,0x5b,'@',None,0x19],4)
     verify(['@'],2)
     emit('ld a,(iy+9)','cp $ED','jp z,copy_length')
     verify([0x11,None,None,0x19],9)
-    emit('ld a,(iy+13)','cp $ED','jp z,copy_word')
+    emit('ld a,(iy+13)','cp $ED','jr z,copy_word')
     verify([1,None,None,0xeb,0xe1],13)
-    emit('call copy_address','ld e,(iy+14)','ld d,(iy+15)','ld (ix+7),e','ld (ix+6),d',
+    emit('call copy_address','ld de,(iy+14)','ld (ix+7),e','ld (ix+6),d',
          'pop iy','ld hl,17','ld de,103','ld a,10','jp copy_exit',
+         'copy_reject:', 'push iy','pop hl','pop iy','jp copy_plain',
          'copy_word:')
     verify([0x4b,'@',None,0xeb,0xe1],14)
     emit('call copy_address','ld de,(iy+15)','call load_word',
@@ -109,20 +111,24 @@ def emit_blocks(emit,load,save,flags):
          'dec hl','ld (hl),d','dec hl','ld (hl),e',
          'pop iy','ld hl,27','ld de,194','ld a,18','copy_exit:',
          'add a,(ix+27)','ld (ix+27),a','add hl,bc','ld c,l','ld b,h','add iy,de',
-         'jp nc,next_op','jp finished',
-         'copy_reject:', 'push iy','pop hl','pop iy','jp copy_plain',
+         # Setup has retired. Tail-enter the existing guarded block
+         # copy with PC already advanced past ED B0. The setup checks
+         # guarantee mapped slot 3 code well away from the stack.
+         'jp c,finished','ld hl,(_fast_read_bias+9)','add hl,bc',
+         'ld hl,(hl)','ld de,$B0ED','or a','sbc.sis hl,de',
+         'jp nz,next_op','inc bc','inc bc','jp short_ldir',
          'copy_restore:', 'pop hl','jp copy_plain',
+         # All operands lie below AF00 in direct RAM. Only the low
+         # word of the ADL load participates in .sis arithmetic.
          'load_word:', 'ld hl,0','ld h,d','ld l,e','ld de,(_fast_read_bias+6)',
-         'add hl,de','ld e,(hl)','inc hl','ld d,(hl)','ret',
+         'add hl,de','ld de,(hl)','ret',
          'copy_sum:', 'ld de,(iy+2)','call load_word','push de',
          'ld de,(iy+6)','call load_word','pop hl','add.sis hl,de','ret',
          'stack_slot:', 'ld hl,(_fast_write_bias+9)','ld de,0','ld d,(ix+3)','ld e,(ix+2)',
          'add hl,de','dec hl','ret',
          'copy_address:', 'call copy_sum','ld de,(iy+10)','add.sis hl,de')
     save(1,'hl')
-    emit('push af','pop de','ld a,e','and $11','ld e,a','ld a,h','and $28',
-         'or e','ld e,a','ld a,(ix+5)','and $C4','or e','ld (ix+5),a',
-         'call stack_slot','ld a,(ix+10)','ld (hl),a','dec hl','ld a,(ix+11)','ld (hl),a','ret')
+    emit('call add16_flags','call stack_slot','ld a,(ix+10)','ld (hl),a','dec hl','ld a,(ix+11)','ld (hl),a','ret')
 
 
 def divide(emit,load,save,flags):
