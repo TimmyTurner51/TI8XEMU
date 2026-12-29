@@ -16,15 +16,15 @@ uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
 unsigned jit_leaf_cost;
 int jit_leaf_delta;
 
-enum { SLOTS=14, SIZE=320 };
+enum { SLOTS=13, SIZE=320 };
 enum { ADL, SIS, SHORT };
 typedef struct {
     uint8_t *original;
     uint8_t op;
 } Slot;
 static Slot slots[SLOTS];
-/* Keep two IY paths in the existing 5 KiB allocation. */
-uint8_t v2_pool[SLOTS+2][SIZE];
+/* Keep three IY paths in the existing 5 KiB allocation. */
+uint8_t v2_pool[SLOTS+3][SIZE];
 static uint8_t *fd_old,fd_valid;
 static uint8_t hand,used,phase;
 static uint8_t *p,*miss,*original,*limit;
@@ -93,8 +93,10 @@ void jit_reset(void){
 }
 
 /* The unpublished tail holds a local rollback stub. Reject oversize
- * translations without ever writing beyond the slot. */
-static void byte(unsigned x){
+ * translations without ever writing beyond the slot.
+ * Dozens of emit sites share the same bounds check. Keeping it out
+ * of line saves CE RAM without adding instructions to translated code. */
+static __attribute__((noinline)) void byte(unsigned x){
     if(p>=limit){overflow=true;return;}
     *p++=x;
 }
@@ -119,11 +121,35 @@ static void expect(uint8_t offset,uint8_t value){
 static void reserve(unsigned ticks){
     seq(jit_lea,3);op(0x11,ticks-1);byte(0x19);jump(0xda,miss);
 }
+/* The entry guard pins the source fetch pointer for this block.
+ * The destination can be any opcode. Resolve through the live vector
+ * each time so that replacing a slot cannot leave dangling edges. */
+enum { COMPACT_TAIL=4 };
+static unsigned source_page;
+extern uint8_t v2_ready[], *v2_fetch[4];
+static void link_to(uint16_t pc){
+    unsigned page=pc>>14,off=pc&16383;
+    /* A different bank can change independently. Link to its live
+     * map stub, which also handles split AppVars and absent pages.
+     * A straddling fetch still needs the full byte bus. */
+    if(page!=source_page || off>16380 || limit-p<18){
+        jump(0xc3,off>16380?jit_next:v2_fetch[page]);
+        return;
+    }
+    const uint8_t *target=g_rdbase[page]+off;
+    jump(0x21,target);byte(0x03); /* HL = fetch window, BC = PC + 1 */
+    if(g_wrbase[page] || (uintptr_t)target>=0xc00000){
+        BYTES(0x7e,0xfe);byte(*target);jump(0xc2,v2_ready);
+    }else{
+        byte(0x3e);byte(*target); /* immutable archive */
+    }
+    byte(0xd9);jump(0x2a,&jit_ops[*target]);byte(0xe9);
+}
 static void retire(uint16_t pc,unsigned refresh,unsigned ticks){
     op(1,pc);
     BYTES(0xdd,0x7e,27,0xc6);byte(refresh);BYTES(0xdd,0x77,27);
     op(0x11,ticks);BYTES(0xfd,0x19);
-    jump(0xda,jit_done);jump(0xc3,jit_next);
+    jump(0xda,jit_done);link_to(pc);
 }
 static void mapped(unsigned page,const uint8_t *base,bool write){
     guard((uintptr_t)&g_rdbase[page],(uintptr_t)base);
@@ -131,7 +157,7 @@ static void mapped(unsigned page,const uint8_t *base,bool write){
 }
 static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
 
-enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN, LDI_RUN, COUNTER, SCAN_WORD, READ_CLEAR, SHIFT_STACK };
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN, LDI_RUN, COUNTER, SCAN_WORD, READ_CLEAR, SHIFT_STACK, INDEX_PAIR };
 typedef struct {
     enum Kind kind;
     unsigned len,step;
@@ -369,9 +395,31 @@ static void conditional(uint8_t op,uint16_t taken,uint16_t next,unsigned r,unsig
     retire(taken,r,t);
 }
 
-extern uint8_t v2_bit_exit[],v2_or_exit[],jit_spcheck[],jit_pushpc[];
+extern uint8_t v2_bit_exit[],v2_bit_tail[],v2_or_exit[],jit_spcheck[],jit_pushpc[];
+/* Publish a second translation at an observed branch destination.
+ * A pair of indexed RES/SET operations leaves guest flags unchanged.
+ * Only memory-only forms can be copied to native CB operations. */
+static uint16_t follow;
+static bool edit_pair(const uint8_t *s){
+    return word(s)==0xcbfd && word(s+4)==0xcbfd &&
+           (s[3]&0x87)==0x86 && (s[7]&0x87)==0x86;
+}
 static void bit_exit(uint16_t target,unsigned ticks,unsigned refresh,unsigned branch){
-    op(1,target);op(0x21,ticks|(refresh<<8));jump(branch,v2_bit_exit);
+    if(source_page==COMPACT_TAIL){
+        op(1,target);op(0x21,ticks|(refresh<<8));jump(branch,v2_bit_tail);
+        return;
+    }
+    /* Skip the whole edge when the condition is false. The shared
+     * flag helper returns here only if another instruction fits. */
+    uint8_t *skip=NULL;
+    if(branch!=0xc3){
+        byte(branch==0xca?0x20:0x28);skip=p;byte(0);
+    }
+    op(1,target);op(0x21,ticks|(refresh<<8));jump(0xcd,v2_bit_exit);
+    if((target>>14)==source_page && (target&16383)<=16376 &&
+       edit_pair(g_rdbase[source_page]+(target&16383)))follow=target;
+    link_to(target);
+    if(skip && !overflow)*skip=p-skip-1;
 }
 
 /* Every BIT preserves carry and kills the other flags. Leave F and
@@ -407,6 +455,10 @@ static bool bit_chain(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c){
             }
         }
     }
+    /* Long mutable chains spend much of their slot guarding code.
+     * Share one compact tail instead of dropping the translation. */
+    if((g_wrbase[source_page] || (uintptr_t)s>=0xc00000) &&
+       (leaf || v->len>13))source_page=COMPACT_TAIL;
     reserve(leaf?137:32*v->width+(v->gap?24:0));
     byte(0xe1);
     unsigned t=0,r=0;
@@ -472,6 +524,23 @@ static void tail_ret(unsigned m1,unsigned ticks){
 
 static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     switch(v->kind){
+    case INDEX_PAIR:{
+        unsigned page=c->iy>>14;
+        const uint8_t *base=g_wrbase[page];
+        /* Exclude code aliases. The first store must never rewrite
+         * the second opcode, even with two bank windows on one page. */
+        if(!base || base!=g_rdbase[page] || base==g_rdbase[source_page])return false;
+        mapped(page,base,true);expect(22,c->iy);expect(23,c->iy>>8);
+        reserve(46);byte(0xe1);
+        uint16_t addr;
+        for(unsigned k=0;k<8;k+=4){
+            addr=c->iy+(int8_t)s[k+2];
+            if((addr>>14)!=page)return false;
+            jump(0x21,base+(addr&16383));byte(0xcb);byte(s[k+3]);
+        }
+        BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
+        retire(pc+8,4,46);return true;
+    }
     case BIT_CHAIN:return bit_chain(v,s,pc,c);
     case ALU_RUN:
         /* No memory references or exits until all guest ALU operations
@@ -513,12 +582,19 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
         BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
         jump(0x21,s+11);op(1,pc+12);jump(0xc3,v2_finish);return true;
     }
-    case SHIFT_STACK:
+    case SHIFT_STACK:{
         /* Leave IY negative even after the longest path. Both exits
          * skip the dispatcher for the inner loop and the final DJNZ. */
         reserve(s[1]?63+25*s[1]:69);byte(0xe1);
         op(1,pc+18);op(0x21,(uint16_t)(pc+18+(int8_t)s[17]));
-        byte(0x3e);byte(s[1]);jump(0xc3,v2_shift);return true;
+        byte(0x3e);byte(s[1]);jump(0xcd,v2_shift);
+        /* Z from the outer DJNZ selects the actual continuation. */
+        byte(0x20);uint8_t *taken_shift=p;byte(0);
+        link_to(pc+18);
+        if(overflow)return false;
+        *taken_shift=p-taken_shift-1;
+        link_to(pc+18+(int8_t)s[17]);return true;
+    }
     case SCAN_WORD:{
         if(!g_rdbase[2])return false;
         /* If JR loops through LD A,(HL) and a tiny DEC HL leaf,
@@ -641,26 +717,27 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
     }
 }
 
-/* An IY chain reached via a taken JR must not evict a hot straight
- * chain. On a low-PC miss try the other gate after its initial EXX.
- * Reconnect the live entries before writing any replacement bytes. */
+/* Share the prefix across straight, branching and modifying blocks.
+ * Both PC comparisons must reach the next live gate on a miss, even
+ * when two entry addresses share their low byte. */
 static void link_fd(void){
-    uint8_t *head=fd_valid&2?v2_pool[SLOTS+1]:fd_old;
-    if(fd_valid&1){
+    uint8_t *head=fd_old;
+    for(int i=2;i>=0;--i)if(fd_valid&(1u<<i)){
         uint8_t *next=head+1;
-        head=v2_pool[SLOTS];
-        memcpy(head+5,&next,3); /* EXX / LD A,C / CP n / JP NZ,nnn */
+        head=v2_pool[SLOTS+i];
+        memcpy(head+5,&next,3);
+        memcpy(head+12,&next,3);
     }
     jit_ops[0xfd]=head;
 }
 
 static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     unsigned i=0;
-    unsigned way=v->skip?2:1;
+    unsigned way=v->kind==INDEX_PAIR?2:v->skip?1:0;
     if(*s==0xfd){
         if(!fd_old)fd_old=jit_ops[0xfd];
-        i=SLOTS+way-1;
-        fd_valid&=~way;link_fd();
+        i=SLOTS+way;
+        fd_valid&=~(1u<<way);link_fd();
         original=fd_old+1;
     }else{
         for(;i<used;i++)if(slots[i].op==*s)break;
@@ -690,8 +767,9 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
             guard((uintptr_t)(s+k),value);
         }
     }
+    source_page=pc>>14;
     if(!translate(v,s,pc,c,room) || overflow)return;
-    if(*s==0xfd){fd_valid|=way;link_fd();return;}
+    if(*s==0xfd){fd_valid|=1u<<way;link_fd();return;}
     Slot *slot=&slots[i];
     slot->op=*s;slot->original=original-1;
     if(i==used)used++;
@@ -805,6 +883,11 @@ void jit_sample(const Z80 *c,int slice){
        s[17]==0x2a && word(s+18)==word(s+1) && s[20]==0x54 &&
        s[21]==0x5d && s[22]==0x29)v.len=23;
     last[h]=s;score[h]=1;
+    follow=0;
     publish(&v,s,pc,c,slice);
+    if(follow){
+        Plan successor={.kind=INDEX_PAIR,.len=8};
+        publish(&successor,g_rdbase[page]+(follow&16383),follow,c,slice);
+    }
 }
 #endif

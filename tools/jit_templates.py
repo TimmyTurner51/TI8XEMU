@@ -39,7 +39,7 @@ def mark(asm,op,t,metadata):
     asm.append(f'part_end_{op}:')
     metadata[op]=(1+byte+2*word,t)
 
-def descriptors(emit,meta,entries):
+def legacy_parts(emit,meta):
     emit('public _jit_parts','_jit_parts:')
     previous='_fast_dispatch'
     for op in range(256):
@@ -54,6 +54,11 @@ def descriptors(emit,meta,entries):
     # Internal width 5 is a two-byte prefix followed by a 16-bit address.
     for op in (0x4b,0x5b,0x7b):
         emit(f'dw ed_ld_{op}-_fast_dispatch',f'db ed_ld_end_{op}-ed_ld_{op},{5+8*20}')
+
+
+def descriptors(emit,meta,v2):
+    if not v2:
+        legacy_parts(emit,meta)
     emit('public _jit_enter','public _jit_leave','public _jit_exit','_jit_enter:')
     for i,r in enumerate('bcdehl'):emit(f'ld {r},(ix+{i+6})')
     emit('ld a,(ix+4)','_jit_leave:')
@@ -69,27 +74,28 @@ def descriptors(emit,meta,entries):
         emit(f'ld (ix+{i+6}),{r}')
     emit('live_hl:','ld (ix+10),h','ld (ix+11),l','ld (ix+4),a','ld a,h','jr live_flags',
          'public _jit_short_de','_jit_short_de:','sbc.sis hl,de','jr live_de')
-    # Preserve all live registers, including the alternate AF used by loops.
-    # The saved A slot is temporary until jit_leave commits guest state.
-    emit('public _jit_mapped','_jit_mapped:', 'push hl','push de','push af',
-         "ex af,af'",'push af','ld de,0','ld d,h','ld e,l','call read',
-         'ld (ix+4),a','pop af',"ex af,af'",'pop af','pop de','pop hl','ret')
-    # BC and both AFs survive. The address is the low 16 bits only.
-    emit('public _jit_put','_jit_put:','push hl','push de','push af',
-         "ex af,af'",'push af','ld de,0','ld d,h','ld e,l','ld a,(ix+4)',
-         'call fast_store','pop af',"ex af,af'",'pop af','pop de','pop hl','ret')
-    # Only a full, directly mapped stack word in the high page is
-    # eligible. All failure exits restore the dispatcher's BC and HL.
-    emit('public _jit_retcheck','_jit_retcheck:',
-         'ld a,(ix+3)','cp $c0','ret c','cp $ff',
-         'jr nz,ret_not_top','ld a,(ix+2)','cp $fe','ccf','ret c',
-         'ret_not_top:','push hl','push bc','ld hl,(_fast_read_bias+9)',
-         'ld a,h','or l','jr z,ret_miss','ld bc,0','ld b,(ix+3)','ld c,(ix+2)',
-         'add hl,bc','ld a,(hl)','cp e','jr nz,ret_miss','inc hl',
-         'ld a,(hl)','cp d','jr nz,ret_miss','pop bc','pop hl','ret',
-         'ret_miss:','pop bc','pop hl','scf','ret',
-         'public _jit_retpop','_jit_retpop:',
-         'ld a,(ix+2)','add a,2','ld (ix+2),a','ret nc','inc (ix+3)','ret')
+    if not v2:
+        # Preserve all live registers, including the alternate AF used by loops.
+        # The saved A slot is temporary until jit_leave commits guest state.
+        emit('public _jit_mapped','_jit_mapped:', 'push hl','push de','push af',
+             "ex af,af'",'push af','ld de,0','ld d,h','ld e,l','call read',
+             'ld (ix+4),a','pop af',"ex af,af'",'pop af','pop de','pop hl','ret')
+        # BC and both AFs survive. The address is the low 16 bits only.
+        emit('public _jit_put','_jit_put:','push hl','push de','push af',
+             "ex af,af'",'push af','ld de,0','ld d,h','ld e,l','ld a,(ix+4)',
+             'call fast_store','pop af',"ex af,af'",'pop af','pop de','pop hl','ret')
+        # Only a full, directly mapped stack word in the high page is
+        # eligible. All failure exits restore the dispatcher's BC and HL.
+        emit('public _jit_retcheck','_jit_retcheck:',
+             'ld a,(ix+3)','cp $c0','ret c','cp $ff',
+             'jr nz,ret_not_top','ld a,(ix+2)','cp $fe','ccf','ret c',
+             'ret_not_top:','push hl','push bc','ld hl,(_fast_read_bias+9)',
+             'ld a,h','or l','jr z,ret_miss','ld bc,0','ld b,(ix+3)','ld c,(ix+2)',
+             'add hl,bc','ld a,(hl)','cp e','jr nz,ret_miss','inc hl',
+             'ld a,(hl)','cp d','jr nz,ret_miss','pop bc','pop hl','ret',
+             'ret_miss:','pop bc','pop hl','scf','ret',
+             'public _jit_retpop','_jit_retpop:',
+             'ld a,(ix+2)','add a,2','ld (ix+2),a','ret nc','inc (ix+3)','ret')
     # A complete CALL/RET leaf requires a contiguous writable stack.
     # A carry miss must leave the dispatch fetch pointer intact.
     emit('public _jit_spcheck','_jit_spcheck:', 'bit_sp:', 'ld a,(ix+3)','cp $C0','ret c',
@@ -99,20 +105,21 @@ def descriptors(emit,meta,entries):
          'ld hl,0','ld h,(ix+3)','ld l,(ix+2)','dec hl','dec hl',
          'ld de,(_fast_write_bias+9)','add hl,de','pop de',
          'ld (hl),e','inc hl','ld (hl),d','pop hl','pop af','ret')
-    # The linker patches only the charge, refresh and local branch bytes.
-    emit('public _jit_rejoin','_jit_rejoin:',"ex af,af'",'exx','lea hl,iy',
-         'ld c,0','add hl,bc','jr c,arm_stop','ld c,0','add iy,bc',
-         'ld a,d','add a,0','ld d,a','exx',"ex af,af'",'jr arm_stop',
-         'arm_stop:','exx',"ex af,af'",'public _jit_charge','_jit_charge:',
-         "ex af,af'",'exx','ld a,d','add a,0','ld d,a','ld c,0',
-         'add iy,bc','exx',"ex af,af'",'ret')
-    # When a RAM operand changes, unpublish a head immediately. The
-    # next comparator is entered with EXX on a fresh dispatch. A stale
-    # non-head remains guarded until the sampling boundary detaches it.
-    emit('public _jit_drop','_jit_drop:','push hl','ld hl,(hl)',
-         'or a','sbc hl,de','pop hl','ret nz','ex de,hl',
-         'inc hl','inc hl','inc hl','inc hl','inc hl','ld hl,(hl)',
-         'dec hl','ex de,hl','ld (hl),de','ret')
+    if not v2:
+        # The linker patches only the charge, refresh and local branch bytes.
+        emit('public _jit_rejoin','_jit_rejoin:',"ex af,af'",'exx','lea hl,iy',
+             'ld c,0','add hl,bc','jr c,arm_stop','ld c,0','add iy,bc',
+             'ld a,d','add a,0','ld d,a','exx',"ex af,af'",'jr arm_stop',
+             'arm_stop:','exx',"ex af,af'",'public _jit_charge','_jit_charge:',
+             "ex af,af'",'exx','ld a,d','add a,0','ld d,a','ld c,0',
+             'add iy,bc','exx',"ex af,af'",'ret')
+        # When a RAM operand changes, unpublish a head immediately. The
+        # next comparator is entered with EXX on a fresh dispatch. A stale
+        # non-head remains guarded until the sampling boundary detaches it.
+        emit('public _jit_drop','_jit_drop:','push hl','ld hl,(hl)',
+             'or a','sbc hl,de','pop hl','ret nz','ex de,hl',
+             'inc hl','inc hl','inc hl','inc hl','inc hl','ld hl,(hl)',
+             'dec hl','ex de,hl','ld (hl),de','ret')
     # LD A,C / XOR or OR (HL) / LD (HL),A / ADD HL,DE / DJNZ.
     # BC points one byte past the guarded RAM entry. Keep the original
     # fetch pointer too, so a partial last iteration can use op_79.
@@ -159,7 +166,8 @@ def descriptors(emit,meta,entries):
          # At exactly zero time resume the loop head next slice.
          # With spare time continue at LD A,C without probing again.
          'stride_resume:','ex de,hl','pop hl','add iy,de','jp c,fallback','jp op_79')
-    control(emit)
+    if not v2:
+        control(emit)
     leaf(emit)
     emit('public _jit_lea','_jit_lea:','lea hl,iy')
     emit('public _jit_next','public _jit_done','_jit_next:','jp next_op',

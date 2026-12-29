@@ -7,6 +7,7 @@ from extended import extras
 from bank import bank_gates
 from blocks import blocks, prefix
 
+v2 = os.getenv("JIT_V2") == "1"
 asm = []
 def emit(*lines):
     for line in lines:
@@ -116,7 +117,8 @@ emit('read16:', 'ld a,d','sub $80','cp $3F','jr nc,read_upper',
      'hot_fetch:','ld hl,0',
      # Contiguous fetches never start at FFFF. The scratch route
      # below owns the 16-bit wrap case.
-     'code_ok:', 'code_mapped:', 'add hl,bc','ld a,(hl)','inc bc','code_ready:',
+     'code_ok:', 'code_mapped:', 'add hl,bc','ld a,(hl)','inc bc',
+     *(('public _v2_ready','_v2_ready:') if v2 else ()), 'code_ready:',
      'exx','ld c,a','ld hl,ops','add hl,bc','add hl,bc','add hl,bc','ld hl,(hl)','jp (hl)',
      'code_miss:', 'ld a,b','cp $3F','jr nc,code_upper',
      # Slot zero cannot change during a native slice. This immediate
@@ -1061,8 +1063,8 @@ for line in asm:
 asm=entries
 table=['entry_'+name for name in table]
 from jit_templates import descriptors
-descriptors(emit,jit_meta,table)
-if os.getenv("JIT_V2") == "1":
+descriptors(emit,jit_meta,v2)
+if v2:
     from v2kernels import kernels
     kernels(emit)
 emit('public _jit_ops','_jit_ops:','ops:')
@@ -1075,11 +1077,13 @@ for current,previous in zip(table[1:],table):
     emit(f'dl ({current}-{previous}) and $FFFFFF')
 emit('public _fast_init','_fast_init:', 'push ix','ld ix,ops',
      'ld hl,(ix+0)','ld b,255','init_ops:', 'lea ix,ix+3',
-     'ld de,(ix+0)','add hl,de','ld (ix+0),hl','djnz init_ops',
-     'ld ix,_jit_parts','ld hl,0','init_parts:','ld a,(ix+3)',
-     'or a','jr z,init_skip','ld de,(ix+0)','add hl,de',
-     'ld (ix+0),l','ld (ix+1),h','init_skip:','lea ix,ix+4',
-     'djnz init_parts','pop ix','ret')
+     'ld de,(ix+0)','add hl,de','ld (ix+0),hl','djnz init_ops')
+if not v2:
+    emit('ld ix,_jit_parts','ld hl,0','init_parts:','ld a,(ix+3)',
+         'or a','jr z,init_skip','ld de,(ix+0)','add hl,de',
+         'ld (ix+0),l','ld (ix+1),h','init_skip:','lea ix,ix+4',
+         'djnz init_parts')
+emit('pop ix','ret')
 # Preserve the pending R delta separately from the stored R. Fixed
 # kernels and the linker still add their deltas to the stored byte.
 # Apply after extracting relocatable spans, retaining their byte sizes.

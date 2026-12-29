@@ -365,6 +365,15 @@ def copy_checks(runner, image, symbols):
                 fixture("call", "3a0082b7"+cc+"085976cd1019fdcb004676"
                         "0000f3f5db09e6d9f1fbc9", 512, value, model=5,
                         hits=3 if taken else 0)
+        if "_v2_ready" in Path(symbols).read_text():
+            # Vary the first callee opcode, the NOP lookahead and
+            # the instruction at the actual return address.
+            for callee in ("3cc9", "003cc9", "00003cc9", "cb07c9",
+                           "210183c9", "3cf5f1fbc9"):
+                for resume in ("00", "018321", "1801", "af", "fdcb0046"):
+                    code = ("cd1019" + resume + "76"*16)[:32]
+                    fixture("call", code + callee, 512, 0, model=5,
+                            hits=2 if callee.endswith("fbc9") else 1)
         # The callee overwrites the return address. The new PC at
         # 591E skips the indexed continuation at the original return.
         fixture("redirect", "cd1019fdcb004676" + "76"*8 +
@@ -476,6 +485,58 @@ def bit_checks(runner, image, symbols):
                 line = (f"{len(cases)} 5 1 {edit} {jit.DEST} 256 32 0 0 "
                         f"{state.hex()} {guest.hex()} {data.hex()}\n")
                 cases.append((("fd", 2, value, sense, edit, 256), line))
+    # The first taken edge can land on any opcode, including another
+    # translated block. Change only the successor after publication
+    # to exercise the live fetch and leave the original head intact.
+    if "_v2_ready" in Path(symbols).read_text():
+        for opcode in ("00", "3c", "06fe", "b7", "210183", "cb07",
+                       "1802", "2802", "2002", "c31e99", "ca1e99",
+                       "cd1e99", "c41e99", "e9", "fe44", "fdcb0046"):
+            for edit in (0, 8):
+                for budget in (63, 64, 65, 96, 256):
+                    state = bytearray(52)
+                    state[:6] = bytes.fromhex("0099 10c2 7fff")
+                    state[10:12] = bytes.fromhex("991e")
+                    state[22:24] = bytes.fromhex("0083")
+                    state[27] = 0xfe
+                    data = bytearray(512)
+                    data[0x100] = 1
+                    guest = bytes.fromhex("fdcb00462012 fdcb0146200c").ljust(24, b"\x76")
+                    guest = (guest + bytes.fromhex(opcode)).ljust(32, b"\x76")
+                    line = (f"{len(cases)} 5 1 {edit} {jit.DEST} {budget} 32 0 0 "
+                            f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                    cases.append(((opcode, 2, 0, 1, edit, budget), line))
+        if "_v2_fetch" in Path(symbols).read_text():
+            for bank in range(4):
+                for offset in (0x108, 0x3efc, 0x3ffc, 0x3ffd, 0x3ffe, 0x3fff):
+                    target = bank*16384 + offset
+                    guest = (bytes.fromhex("fdcb0046c2") + target.to_bytes(2, "little")
+                             + bytes.fromhex("fdcb0146200c")).ljust(32, b"\x76")
+                    state = bytearray(52)
+                    state[:6] = bytes.fromhex("0099 10c2 7fff")
+                    state[22:24] = bytes.fromhex("0083")
+                    data = bytearray(512)
+                    data[0x100] = 1
+                    for budget in (63, 64, 257):
+                        line = (f"{len(cases)} 5 1 9 {jit.DEST} {budget} 32 0 0 "
+                                f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                        cases.append(((target, 2, 0, 0, 9, budget), line))
+        # A live vector can enter another published slot. Check real
+        # SET/RES operations, alias rejection and a changed operand.
+        for edit in (10, 11, 12):
+            for ops in ("86ce", "c6be", "be86", "fefe"):
+                for disp in ("ff", "01", "7f", "80"):
+                    guest = bytes.fromhex("fdcb0046200a fdcb01462004 76767676 "
+                                          f"fdcb{disp}{ops[:2]} fdcb01{ops[2:]}").ljust(32, b"\x76")
+                    state = bytearray(52)
+                    state[:6] = bytes.fromhex("0099 10c2 7fff")
+                    state[22:24] = bytes.fromhex("0083" if edit == 12 else "00c3")
+                    data = bytearray(512)
+                    data[256] = 1
+                    for budget in (63, 64, 77, 78, 79, 257):
+                        line = (f"{len(cases)} 5 16 {edit} {jit.DEST} {budget} 32 0 0 "
+                                f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                        cases.append(((ops, 2, disp, 0, edit, budget), line))
     def replay(mode):
         proc = subprocess.run([runner, image, symbols, mode], text=True,
                               stdout=subprocess.PIPE, timeout=90, check=True,
@@ -484,11 +545,15 @@ def bit_checks(runner, image, symbols):
     hits = 0
     for (key, _), a, b in zip(cases, replay("--plain"), replay("--kernels"), strict=True):
         prefix, length, exit_at, carry, edit, budget = key
-        expected = budget >= 120 if edit == 7 else budget >= length*32 and edit in (0, 3, 5, 6)
+        expected = budget >= 120 if edit == 7 else budget >= length*32 and edit in (0, 3, 5, 6, 8, 9)
+        if edit in (10, 11, 12):
+            expected = int(budget >= 64) + 2*int(edit == 10 and budget >= 78)
         if a[0] != b[0] or a[2] != b[2] or a[4:] != b[4:] or int(b[1]) != int(expected):
             raise ValueError(f"{key}: fixed {a[:4]} {a[4][:104]} vs JIT {b[:4]} {b[4][:104]}")
+        if edit == 9 and b[4][12:16] != "1234":
+            raise ValueError(f"{key}: branch missed the new bank")
         hits += int(b[1])
-    print(f"{len(cases)} indexed BIT cases matched, {hits} compiled exits")
+    print(f"{len(cases)} indexed BIT cases matched, {hits} native exits and edits")
 
 
 def run(core, image, symbols, tmp):

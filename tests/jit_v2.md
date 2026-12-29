@@ -1,5 +1,7 @@
 # TI8XEMU - jit-v2 native loop experiment
 
+[General native links and executable size](jit_v2_links.md)
+
 [Linked calls, returns and conditional branches](jit_v2_flow.md)
 
 [Native copies, arithmetic and stack benchmarks](jit_v2_copy.md)

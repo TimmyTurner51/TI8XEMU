@@ -2,6 +2,9 @@
 
 
 def kernels(emit):
+    # Cross-bank exits use map_fetch's four patchable stubs. The JIT
+    # never stores a host pointer into a separately switchable page.
+    emit('public _v2_fetch','_v2_fetch:','dl low_fetch,bank_fetch,high_fetch,stack_fetch')
     # BC and HL are the fall-through and taken PCs. The mask is
     # bounded by seven, so the complete variable loop fits the guard.
     # RRA takes carry from AND, then from RR E on subsequent trips.
@@ -16,8 +19,8 @@ def kernels(emit):
          'exx','ld a,9','add a,d','ld d,a','ld c,63','add iy,bc','exx',
          'v2_unstack:','call stack_pop','ld (ix+8),d',
          'ld a,(ix+7)','ld (ix+9),a','call stack_pop','dec d','ld (ix+6),d',
-         'pop bc','pop hl','jp z,next_op','ld c,l','ld b,h',
-         'exx','ld c,5','add iy,bc','exx','jp next_op')
+         'pop bc','pop hl','ret z','ld c,l','ld b,h',
+         'exx','ld c,5','add iy,bc','exx','ret')
 
     # Keep the counter's untaken edge inside native code. BC is
     # already past ADD HL,HL. Its handler owns the next time charge.
@@ -26,22 +29,19 @@ def kernels(emit):
          'exx','ld a,12','add a,d','ld d,a','ld c,105','add iy,bc',
          'exx','jp op_29')
 
-    # CSE CALL with an indexed continuation. Read both opcodes live,
+    # CSE CALL to any mapped low-page routine. Read both opcodes live,
     # preserve the DEC A device exit and use ordinary stack semantics.
     # Calls with a tight budget use the existing dispatcher instead.
     emit('public _v2_call','_v2_call:','exx','v2_cd_body:',
          'ld a,iyh','inc a','jp z,direct_cd',
          'inc hl','inc hl','inc hl','ld a,(hl)','dec hl','dec hl','dec hl',
-         'cp $3D','jp z,fallback','cp $FD','jp nz,direct_cd',
+         'cp $3D','jp z,fallback',
+         'ld a,c','cp $A7','jr nz,v2_cd_safe','ld a,b','cp $18','jp z,fallback',
+         'v2_cd_safe:',
          'ld a,(ix+3)','cp $C1','jp c,direct_cd',
          'ld de,0','inc hl','ld e,(hl)','inc hl','ld d,(hl)','dec hl','dec hl',
          'ld a,d','cp $3F','jp nc,direct_cd',
-         'push hl','ld hl,(low_fetch+1)','add hl,de','ld a,(hl)',
-         'cp $21','jr z,v2_link_call','or a','jr nz,v2_cd_miss',
-         'inc hl','ld a,(hl)','or a','jr nz,v2_cd_miss','inc hl',
-         'ld a,(hl)','cp $F3','jr z,v2_link_call',
-         'v2_cd_miss:','pop hl','jp direct_cd',
-         'v2_link_call:','pop hl','inc bc','inc bc',
+         'inc.sis bc','inc.sis bc',
          # Use the aligned word shortcut only when both bytes are
          # inside the page. Keep the live target in DE across the push.
          'ld a,(ix+3)','inc a','jr nz,v2_push_slow',
@@ -51,10 +51,15 @@ def kernels(emit):
          'ld b,d','ld c,e','jr v2_called',
          'v2_push_slow:','push de','ld h,b','ld l,c','call stack_push_hl','pop bc',
          'v2_called:','ld hl,(low_fetch+1)','add hl,bc','ld a,(hl)','inc bc',
-         'exx','inc d','ld c,17','add iy,bc','or a','jr z,v2_link_nops',
-         'ld hl,(ops+3*$21)','jp (hl)',
-         'v2_link_nops:','inc d','inc d','ld c,8','add iy,bc',
-         'exx','inc bc','inc bc','inc hl','inc hl','exx','jp _v2_di')
+         # Resolve the callee after writing the return word. Any
+         # opcode can enter through the live vector. Fold two NOPs
+         # only when the following DI has its full fetch window.
+         'exx','inc d','ld c,17','add iy,bc','exx','or a','jr z,v2_nops',
+         'cp $21','jp nz,code_ready','exx','ld hl,(ops+3*$21)','jp (hl)','v2_nops:',
+         'inc hl','ld a,(hl)','or a','jr nz,v2_one_nop',
+         'inc hl','ld a,(hl)','cp $F3','jr nz,v2_two_nops',
+         'inc bc','inc bc','exx','inc d','inc d','ld c,8','add iy,bc','jp _v2_di',
+         'v2_two_nops:','dec hl','v2_one_nop:','dec hl','xor a','jp code_ready')
 
     # Resolve the actual popped PC, including a modified return word.
     # Never retain a native pointer across a stack change or a remap.
@@ -67,7 +72,7 @@ def kernels(emit):
          'ld a,b','sub $40','cp $3F','jp nc,next_op',
          'ld a,(bank_fetch)','cp $21','jp nz,next_op',
          'ld hl,(bank_fetch+1)','add hl,bc','ld a,(hl)','cp $FD','jr z,v2_ret_fd',
-         'jp next_op','v2_ret_fd:','inc bc','exx','ld hl,(ops+3*$FD)','jp (hl)')
+         'jp v2_fetched','v2_ret_fd:','inc bc','exx','ld hl,(ops+3*$FD)','jp (hl)')
 
     # The carry exit performs a real conditional return. On the other
     # two paths the ADD flags die at CP. DE retains the summed address.
@@ -136,11 +141,15 @@ def kernels(emit):
          'inc bc','inc bc','exx','inc d','inc d','ld c,15','add iy,bc',
          'jp _v2_input')
 
+    # A live fetch with a verified four-byte window can always enter
+    # the current vector, even after a modified return or bank change.
+    emit('v2_fetched:','inc bc','jp code_ready')
     # Taken branch after OR A. Preserve parity and take X/Y from A.
     emit('public _v2_or_exit','_v2_or_exit:',
          'ld (ix+24),e','ld (ix+25),d','push af','pop de',
-         'xor e','and $28','xor e','ld (ix+5),a','jr v2_bit_commit')
+         'xor e','and $28','xor e','ld (ix+5),a','call v2_bit_commit','jp next_op')
 
+    emit('public _v2_bit_tail','_v2_bit_tail:','call _v2_bit_exit','jp next_op')
     # Compiled indexed BIT exits keep A/Z from the final AND, DE is
     # its guest address, BC is the continuation, H/L are M1/T deltas.
     # Use the high effective address for undocumented X/Y, even when
@@ -151,7 +160,7 @@ def kernels(emit):
          'v2_bit_flags:','ld e,a','ld a,d','and $28','or e','ld e,a',
          'ld a,(ix+5)','and 1','or e','ld (ix+5),a',
          'v2_bit_commit:','ld a,(ix+27)','add a,h','ld (ix+27),a',
-         'ld de,0','ld e,l','add iy,de','jp c,_jit_done','jp _jit_next')
+         'ld de,0','ld e,l','add iy,de','ret nc','pop hl','jp _jit_done')
 
     # BC holds PC+1 and HL points to the opcode. Only look beyond the
     # four-byte fetch window in an interior, directly mapped code bank.
@@ -201,7 +210,7 @@ def kernels(emit):
          # OR A tested zero. The JP destination can itself start a CALL.
          'ld (ix+5),$44','exx','inc d','ld c,10','add iy,bc','exx',
          'ld a,b','sub $40','cp $3F','jp nc,next_op',
-         'ld hl,(bank_fetch+1)','add hl,bc','ld a,(hl)','cp $CD','jp nz,next_op',
+         'ld hl,(bank_fetch+1)','add hl,bc','ld a,(hl)','cp $CD','jp nz,v2_fetched',
          'inc bc','jp v2_cd_body',
          'v2_advance:','inc bc','inc bc','inc bc','v2_abs_done:','ld a,10','jp v2_edge',
          'v2_z:','ld a,e','or a','jr z,v2_relative','jr v2_skip',
@@ -231,11 +240,11 @@ def kernels(emit):
          # The branch behind the skipped CALL may return to POP AF.
          # The original AND reserved at least 257 ticks at entry.
          'ld a,b','cp $3F','jp nc,next_op','ld hl,(low_fetch+1)','add hl,bc',
-         'ld a,(hl)','cp $18','jp nz,next_op','inc hl','ld a,(hl)',
+         'ld a,(hl)','cp $18','jp nz,v2_fetched','inc hl','ld a,(hl)',
          'inc bc','inc bc','ld l,a','add a,a','sbc a,a','ld h,a','add.sis hl,bc',
          'ld c,l','ld b,h','exx','inc d','ld c,12','add iy,bc','exx',
          'ld a,b','cp $3F','jp nc,next_op','ld hl,(low_fetch+1)','add hl,bc',
-         'ld a,(hl)','cp $F1','jp nz,next_op','inc bc','exx','jp _v2_pop',
+         'ld a,(hl)','cp $F1','jp nz,v2_fetched','inc bc','exx','jp _v2_pop',
          'v2_short:','ld a,7',
          'v2_edge:','exx','inc d','ld c,a','add iy,bc','exx',
          'v2_materialize:','ld a,e','or a','push af','pop hl','xor l','and $28',

@@ -124,7 +124,7 @@ static void next_case(void){
     cpu.registers.MBASE=0xd2;
     cpu.IEF1=cpu.IEF2=cpu.IEF_wait=false;
     stage=0;room=budget;change=mutation;
-    resample=compare==2 && begin && end>=5?4:0;
+    resample=compare==2 && begin && (end==5 || end==6)?4:0;
     cpu_flush(device?reset_pc:mode?ENTRY:fast,true);  /* Only enter from ADL. The block switches itself. */
     first=last=heads=starts=short_count=short_prefix=long_prefix=0;
     start=now();
@@ -185,7 +185,21 @@ void v2_observe(void){
                     if(end==2 && begin!=32)mem_poke_byte(G+22,4);
                     if(end==3)mem_poke_byte(SRC+0x2ff,0x80);
                     if(end==4){page(3,0xd56000);mem_poke_byte(dirty,1);}
-                    if(end>=5)mem_poke_byte(G,end==5?0:13);
+                    if(end==5 || end==6)mem_poke_byte(G,end==5?0:13);
+                    if(end==8)mem_poke_byte(SRC+0x1918,0x3d);
+                    if(end==11)mem_poke_byte(SRC+0x1913,0xee);
+                    if(end==9){
+                        /* Replace the other banks after compilation.
+                         * LD BC,1234h can straddle any page boundary. */
+                        const unsigned bases[]={0xd4e000,0xd52000,SRC,0xd56000};
+                        const unsigned code[]={1,0x34,0x12,0x76};
+                        unsigned at=mem_peek_byte(SRC+0x1905) |
+                                    (mem_peek_byte(SRC+0x1906)<<8);
+                        for(unsigned i=0;i<4;i++)page(i,bases[i]);
+                        mem_poke_byte(dirty,1);
+                        for(unsigned i=0;i<4;i++,at=(at+1)&65535)
+                            mem_poke_byte(bases[at>>14]+(at&16383),code[i]);
+                    }
                 }
                 word(SP+6,-room);
                 cpu.registers.IX=0x345678;
@@ -204,6 +218,10 @@ void v2_observe(void){
                    pc==bulk || pc==tail || pc==subword ||
                    pc==push_af || pc==pop_af || pc==carry || pc==scan || pc==finish)hits++;
             }else if(pc==bit_exit || pc==or_exit)hits++;
+            /* Count both native memory bit edits, excluding the fixed
+             * handler and the branch block leading to this slot. */
+            if(begin==16 && pc>=pool+15*320 && pc<pool+16*320 &&
+               !cpu.PREFIX && !cpu.SUFFIX && mem_peek_byte(pc)==0xcb)hits++;
         }else if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
                              pc==probe[2] || pc==probe[3]))hits++;
         if(pc==pool)heads++;
@@ -253,7 +271,7 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_v2_finish"))finish=v;
         if(!strcmp(key,"_v2_carry"))carry=v;
         if(!strcmp(key,"_v2_compare"))scan=v;
-        if(!strcmp(key,"v2_link_call"))linked=v;
+        if(!strcmp(key,"v2_called"))linked=v;
         if(!strcmp(key,"_jit_pushpc"))leaf_push=v;
         if(!strcmp(key,"_v2_shift"))shift=v;
         if(!strcmp(key,"_v2_scale"))scale=v;
