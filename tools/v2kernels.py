@@ -2,6 +2,23 @@
 
 
 def kernels(emit):
+    # Taken branch after OR A. Preserve parity and take X/Y from A.
+    emit('public _v2_or_exit','_v2_or_exit:',
+         'ld (ix+24),e','ld (ix+25),d','push af','pop de',
+         'xor e','and $28','xor e','ld (ix+5),a','jr v2_bit_commit')
+
+    # Compiled indexed BIT exits keep A/Z from the final AND, DE is
+    # its guest address, BC is the continuation, H/L are M1/T deltas.
+    # Use the high effective address for undocumented X/Y, even when
+    # the signed displacement crosses a 256-byte boundary.
+    emit('public _v2_bit_exit','_v2_bit_exit:',
+         'ld (ix+24),e','ld (ix+25),d','jr z,v2_bit_zero',
+         'and $80','or $10','jr v2_bit_flags','v2_bit_zero:','ld a,$54',
+         'v2_bit_flags:','ld e,a','ld a,d','and $28','or e','ld e,a',
+         'ld a,(ix+5)','and 1','or e','ld (ix+5),a',
+         'v2_bit_commit:','ld a,(ix+27)','add a,h','ld (ix+27),a',
+         'ld de,0','ld e,l','add iy,de','jp c,_jit_done','jp _jit_next')
+
     # BC holds PC+1 and HL points to the opcode. Only look beyond the
     # four-byte fetch window in an interior, directly mapped code bank.
     # A negative budget with IYH != ff leaves at least 257 guest ticks.

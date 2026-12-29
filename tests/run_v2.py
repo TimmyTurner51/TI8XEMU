@@ -288,6 +288,88 @@ def kernel_checks(runner, image, symbols):
     print(f"{len(cases)} fixed vs jit-v2 kernel cases matched")
 
 
+def bit_checks(runner, image, symbols):
+    """Differential test the compiled BIT exits, including post-compile edits."""
+    cases = []
+    for prefix in ("dd", "fd"):
+        for length in (2, 3, 4):
+            for exit_at in range(length+1):
+                for carry in (0, 1):
+                    for edit in (0, 1, 2, 3, 4):
+                        if edit and (length != 4 or prefix != "fd" or exit_at != length):
+                            continue
+                        # Taken edges terminate at 991E. A taken CALL must
+                        # leave its guest return word in the mapped stack.
+                        pairs = ("cbff7e2018", "cb0146ca1e99", "cb8056c41e99", "cb7f6e2805")
+                        code = bytes.fromhex("".join(prefix+x for x in pairs[:length]))
+                        guest = code.ljust(32, b"\x76")
+                        state = bytearray(52)
+                        state[:6] = bytes((0, 0x99, 0x10, 0xc2, 0x70, 0xfe|carry))
+                        index = 0xc300 if edit == 4 else 0x8300
+                        off = 20 if prefix == "dd" else 22
+                        state[off:off+2] = index.to_bytes(2, "little")
+                        state[24:28] = bytes((0x44, 0xbb, 0x17, 0xfb))
+                        data = bytearray(512)
+                        data[0xff] = 0x80 if exit_at == 0 else 0
+                        data[0x101] = 0 if exit_at == 1 else 1
+                        data[0x80] = 4 if exit_at == 2 else 0
+                        data[0x17f] = 0 if exit_at == 3 else 0x20
+                        for budget in (19, 20, 26, 27, 31, 32, 56, 57, 77, 87,
+                                       32*length-1, 32*length, 240):
+                            line = (f"{len(cases)} 5 7 {edit} {jit.DEST} {budget} 32 0 0 "
+                                    f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                            key = prefix, length, exit_at, carry, edit, budget
+                            cases.append((key, line))
+    # Bridge the two runs via LD A,(nn) / OR A / JR cc. Check both
+    # the OR flags on a side exit and cleared carry on the next BIT.
+    for prefix in ("dd", "fd"):
+        for sense in (0x20, 0x28):
+            guest = bytes.fromhex(f"{prefix}cbff7e2018 {prefix}cb0146ca1e99 "
+                                  f"3a0283b7{sense:02x}0b {prefix}cb80562005").ljust(32, b"\x76")
+            state = bytearray(52)
+            state[:6] = bytes.fromhex("0099 10c2 77ff")
+            off = 20 if prefix == "dd" else 22
+            state[off:off+2] = bytes.fromhex("0083")
+            state[27] = 0xfb
+            for value in (0, 1, 0x28, 0xff):
+                for final in (0, 4):
+                    data = bytearray(512)
+                    data[0x101:0x103] = bytes((1, value))
+                    data[0x80] = final
+                    for budget in (119, 120, 256):
+                        line = (f"{len(cases)} 5 1 0 {jit.DEST} {budget} 32 0 0 "
+                                f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                        cases.append(((prefix, 3, value, sense, 7, budget), line))
+    # Two IY chains share the same dispatch entry. The second one
+    # jumps over an alternate path to another indexed test.
+    for edit in (5, 6):
+        for value in (0, 1, 2, 3):
+            for sense in (0x20, 0x28):
+                guest = bytes.fromhex("fdcb00462818 fdcb01462012 76 "
+                                      f"fdcb0046{sense:02x}02 7676 fdcb01462003").ljust(32, b"\x76")
+                state = bytearray(52)
+                state[:6] = bytes.fromhex("0099 10c2 77ff")
+                state[22:24] = bytes.fromhex("0083")
+                data = bytearray(512)
+                data[256:258] = bytes((value, value >> 1))
+                line = (f"{len(cases)} 5 1 {edit} {jit.DEST} 256 32 0 0 "
+                        f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                cases.append((("fd", 2, value, sense, edit, 256), line))
+    def replay(mode):
+        proc = subprocess.run([runner, image, symbols, mode], text=True,
+                              stdout=subprocess.PIPE, timeout=90, check=True,
+                              input="".join(line for _, line in cases))
+        return [line.split() for line in proc.stdout.splitlines()]
+    hits = 0
+    for (key, _), a, b in zip(cases, replay("--plain"), replay("--kernels"), strict=True):
+        prefix, length, exit_at, carry, edit, budget = key
+        expected = budget >= 120 if edit == 7 else budget >= length*32 and edit in (0, 3, 5, 6)
+        if a[0] != b[0] or a[2] != b[2] or a[4:] != b[4:] or int(b[1]) != int(expected):
+            raise ValueError(f"{key}: fixed {a[:4]} {a[4][:104]} vs JIT {b[:4]} {b[4][:104]}")
+        hits += int(b[1])
+    print(f"{len(cases)} indexed BIT cases matched, {hits} compiled exits")
+
+
 def run(core, image, symbols, tmp):
     source = (core / "cpu.c").read_text().replace("if (r->PC == watch_pc) sample_guest();", "")
     marker = "/* fetch opcode */"
@@ -304,6 +386,8 @@ def run(core, image, symbols, tmp):
         device_checks(runner, image, symbols)
         if "v2_sample" in sy:
             kernel_checks(runner, image, symbols)
+        if "_v2_bit_exit" in sy:
+            bit_checks(runner, image, symbols)
     for bad, n, u in [("8910fd", 1, 1), ("d310fd", 1, 1), ("8110fc", 4, 1), ("1910fd", 8, 1),
                       ("1210fd", 1, 1), ("8110fd", 0, 1), ("8110fd", 7, 8),
                       ("19"*20+"8110e9", 16, 8)]:

@@ -24,7 +24,7 @@ static unsigned heads,starts;
  * No desktop-generated machine code is injected on this path. */
 static unsigned device,reset_pc,sample,pool,done_pc,stage,room,change;
 static unsigned compare,model,latches,link_byte,reads;
-static unsigned probe[4],hits,port;
+static unsigned probe[4],hits,port,bit_exit,or_exit,resample;
 static uint64_t start,first,last;
 static uint64_t now(void){return cpu.baseCycles+cpu.cycles;}
 static void fail(const char *why){
@@ -103,6 +103,7 @@ static void next_case(void){
     cpu.registers.MBASE=0xd2;
     cpu.IEF1=cpu.IEF2=cpu.IEF_wait=false;
     stage=0;room=budget;change=mutation;
+    resample=compare==2 && begin && end>=5?4:0;
     cpu_flush(device?reset_pc:mode?ENTRY:fast,true);  /* Only enter from ADL. The block switches itself. */
     first=last=heads=starts=short_count=short_prefix=long_prefix=0;
     start=now();
@@ -139,11 +140,28 @@ void v2_observe(void){
             word(SP,STOP);word(SP+3,G);
             cpu.registers.SPL=SP;
             if(compare==1)stage=1;
-            if(stage++==0){
+            if(stage==0 || resample){
+                if(stage==1){
+                    /* Sample a second path after the first was published.
+                     * Compiler sampling is decimated by four. */
+                    mem_poke_byte(G,13);
+                    resample--;
+                }
+                stage=1;
                 word(SP+6,room);
                 cpu_flush(sample,true);
             }else{
+                stage=2;
                 if(change)mem_poke_byte(SRC+0x1901,0xab);
+                if(compare && begin){
+                    /* Change one assumption between sampling and dispatch.
+                     * The control runner receives the same edit. */
+                    if(end==1)mem_poke_byte(SRC+0x1900+begin-1,0x76);
+                    if(end==2)mem_poke_byte(G+22,4);
+                    if(end==3)mem_poke_byte(SRC+0x2ff,0x80);
+                    if(end==4){page(3,0xd56000);mem_poke_byte(dirty,1);}
+                    if(end>=5)mem_poke_byte(G,end==5?0:13);
+                }
                 word(SP+6,-room);
                 cpu.registers.IX=0x345678;
                 cpu.registers.IY=0x654321;
@@ -155,8 +173,10 @@ void v2_observe(void){
     }
     if(device){
         if(stage!=2)return;
-        if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
-                       pc==probe[2] || pc==probe[3]))hits++;
+        if(compare && begin){
+            if(pc==bit_exit || pc==or_exit)hits++;
+        }else if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
+                             pc==probe[2] || pc==probe[3]))hits++;
         if(pc==pool)heads++;
         if(pc==done_pc)starts++;
         if(!cpu.ADL)short_count++;
@@ -199,6 +219,8 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_jit_reset"))reset_pc=v;
         if(!strcmp(key,"_jit_sample"))sample=v;
         if(!strcmp(key,"_v2_pool"))pool=v;
+        if(!strcmp(key,"_v2_bit_exit"))bit_exit=v;
+        if(!strcmp(key,"_v2_or_exit"))or_exit=v;
         if(!strcmp(key,"_jit_done"))done_pc=v;
         if(!strcmp(key,"_model"))model=v;
         if(!strcmp(key,"_g_portreg"))latches=v;

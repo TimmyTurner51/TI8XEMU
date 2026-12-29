@@ -16,14 +16,16 @@ uint8_t jit_leaf_kind,jit_leaf_hi,jit_leaf_r;
 unsigned jit_leaf_cost;
 int jit_leaf_delta;
 
-enum { SLOTS=16, SIZE=320 };
+enum { SLOTS=14, SIZE=320 };
 enum { ADL, SIS, SHORT };
 typedef struct {
     uint8_t *original;
     uint8_t op;
 } Slot;
 static Slot slots[SLOTS];
-uint8_t v2_pool[SLOTS][SIZE];
+/* Keep two IY paths in the existing 5 KiB allocation. */
+uint8_t v2_pool[SLOTS+2][SIZE];
+static uint8_t *fd_old,fd_valid;
 static uint8_t hand,used,phase;
 static uint8_t *p,*miss,*original,*limit;
 static bool overflow;
@@ -46,6 +48,8 @@ static void install_kernels(void){
 }
 
 void jit_reset(void){
+    if(fd_old)jit_ops[0xfd]=fd_old;
+    fd_old=NULL;fd_valid=0;
     if(input_old)jit_ops[0xdb]=input_old;
     if(test_old)jit_ops[0x3a]=test_old;
     if(ed_old)jit_ops[0xed]=ed_old;
@@ -99,12 +103,51 @@ static void mapped(unsigned page,const uint8_t *base,bool write){
 }
 static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
 
-enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN };
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN };
 typedef struct {
     enum Kind kind;
     unsigned len,step;
-    uint8_t width,carry;
+    uint8_t width,carry,skip,gap;
 } Plan;
+
+/* Recognize an indexed BIT followed by JR, JP or CALL on Z/NZ. A
+ * single pair already has a fast handler. Compile runs of 2..4. */
+static unsigned bit_pair(const uint8_t *s){
+    if((s[0]&0xdf)!=0xdd || s[1]!=0xcb || (s[3]&0xc7)!=0x46)return 0;
+    unsigned op=s[4]&0xf7;
+    return op==0x20?6:(op==0xc2 || op==0xc4)?7:0;
+}
+
+static bool bit_plan(Plan *v,const uint8_t *s,unsigned left,const Z80 *c){
+    while(v->width<4 && left>=7 && s[v->len]==*s){
+        unsigned n=bit_pair(s+v->len);
+        if(!n)break;
+        /* Ten mutable triplet guards would exceed a 320-byte slot. */
+        if(v->len+n>27)break;
+        v->len+=n;left-=n;v->width++;
+    }
+    v->kind=BIT_CHAIN;
+    /* A forward JR can skip an alternate path to a second test.
+     * Keep the skipped bytes guarded too. Never follow a back edge. */
+    if(v->width==1 && v->len==6 && *s==0xfd && s[5] && s[5]<=12 &&
+       left>=s[5]+7 && s[6+s[5]]==*s){
+        unsigned n=bit_pair(s+6+s[5]);
+        if(n){v->skip=s[5];v->len+=s[5]+n;v->width++;}
+    }
+    /* Bridge LD A,(nn) / OR A / JR cc to one more indexed test.
+     * Reuse the existing mapping guard. Leave room for byte checks
+     * when the code itself lives in mutable memory. */
+    const uint8_t *q=s+v->len;
+    if(v->width>=2 && !v->skip && left>=13 && q[0]==0x3a &&
+       q[3]==0xb7 && (q[4]&0xf7)==0x20 && q[6]==*s &&
+       (word(q+1)>>14)==((*s==0xfd?c->iy:c->ix)>>14)){
+        unsigned n=bit_pair(q+6);
+        if(n && (v->len+6+n<=25 || (uintptr_t)s<0xc00000)){
+            v->gap=1;v->len+=6+n;v->width++;
+        }
+    }
+    return v->width>=2;
+}
 
 static bool decode(Plan *v,const uint8_t *s,unsigned page){
     /* Keep flags live for ADC/SBC, but only write architectural F on
@@ -257,8 +300,64 @@ static void conditional(uint8_t op,uint16_t taken,uint16_t next,unsigned r,unsig
     retire(taken,r,t);
 }
 
+extern uint8_t v2_bit_exit[],v2_or_exit[];
+static void bit_exit(uint16_t target,unsigned ticks,unsigned refresh,unsigned branch){
+    op(1,target);op(0x21,ticks|(refresh<<8));jump(branch,v2_bit_exit);
+}
+
+/* Every BIT preserves carry and kills the other flags. Leave F and
+ * WZ unmaterialized through fall-through edges. Re-read guest RAM
+ * on every execution, even if two tests use the same address. */
+static bool bit_chain(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c){
+    uint16_t index=*s==0xfd?c->iy:c->ix;
+    unsigned off=*s==0xfd?22:20;
+    unsigned page=index>>14;
+    const uint8_t *base=g_rdbase[page];
+    if(!base || g_wrbase[page]!=base)return false;
+    expect(off,index);expect(off+1,index>>8);
+    mapped(page,base,false);
+    reserve(32*v->width+(v->gap?24:0));
+    byte(0xe1);
+    unsigned t=0,r=0;
+    for(unsigned i=0;i<v->width;i++){
+        if(v->gap && i+1==v->width){
+            /* DE still holds WZ. OR clears carry for the next BIT. */
+            jump(0x3a,base+(word(s+1)&16383));
+            BYTES(0xb7,0xdd,0x77,4);
+            op(1,(uint16_t)(pc+6+(int8_t)s[5]));
+            op(0x21,(t+29)|((r+3)<<8));
+            jump(s[4]==0x28?0xca:0xc2,v2_or_exit);
+            BYTES(0xdd,0x36,5,0);
+            pc+=6;s+=6;t+=24;r+=3;
+        }
+        uint16_t addr=index+(int8_t)s[2];
+        if((addr>>14)!=page)return false;
+        unsigned branch=s[4],cc=branch&8?0xca:0xc2;
+        bool rel=branch<0x40,call=(branch&0xf7)==0xc4;
+        unsigned n=rel?6:7;
+        jump(0x3a,base+(addr&16383));BYTES(0xe6);byte(1<<((s[3]>>3)&7));
+        op(0x11,addr);
+        /* Leave a taken CALL at its opcode for the normal stack and
+         * banking checks. No push or CALL charge on that side exit. */
+        if(v->skip && !i){
+            /* Branch taken stays in the block. Exit on fall-through. */
+            bit_exit(pc+6,27,3,cc^8);
+            pc+=6+v->skip;s+=6+v->skip;t=32;r=3;
+            continue;
+        }
+        if(call)bit_exit(pc+4,t+20,r+2,cc);
+        else if(rel)bit_exit(pc+6+(int8_t)s[5],t+32,r+3,cc);
+        else bit_exit(word(s+5),t+30,r+3,cc);
+        t+=rel?27:30;r+=3;
+        pc+=n;s+=n;
+    }
+    bit_exit(pc,t,r,0xc3);
+    return true;
+}
+
 static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     switch(v->kind){
+    case BIT_CHAIN:return bit_chain(v,s,pc,c);
     case ALU_RUN:
         /* No memory references or exits until all guest ALU operations
          * have executed. Preserve only the final X/Y from A. */
@@ -309,15 +408,33 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
     }
 }
 
+/* An IY chain reached via a taken JR must not evict a hot straight
+ * chain. On a low-PC miss try the other gate after its initial EXX.
+ * Reconnect the live entries before writing any replacement bytes. */
+static void link_fd(void){
+    uint8_t *head=fd_valid&2?v2_pool[SLOTS+1]:fd_old;
+    if(fd_valid&1){
+        uint8_t *next=head+1;
+        head=v2_pool[SLOTS];
+        memcpy(head+5,&next,3); /* EXX / LD A,C / CP n / JP NZ,nnn */
+    }
+    jit_ops[0xfd]=head;
+}
+
 static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     unsigned i=0;
-    for(;i<used;i++)if(slots[i].op==*s)break;
-    if(i==SLOTS)i=hand;
-    Slot *slot=&slots[i];
-    /* One gate per opcode. Remove the old gate before reusing its bytes.
-     * Emission runs synchronously, only outside fast_dispatch. */
-    if(i<used)jit_ops[slot->op]=slot->original;
-    original=jit_ops[*s]+1;
+    unsigned way=v->skip?2:1;
+    if(*s==0xfd){
+        if(!fd_old)fd_old=jit_ops[0xfd];
+        i=SLOTS+way-1;
+        fd_valid&=~way;link_fd();
+        original=fd_old+1;
+    }else{
+        for(;i<used;i++)if(slots[i].op==*s)break;
+        if(i==SLOTS)i=hand;
+        if(i<used)jit_ops[slots[i].op]=slots[i].original;
+        original=jit_ops[*s]+1;
+    }
     uint8_t *base=v2_pool[i];
     p=base;limit=miss=base+SIZE-5;overflow=false;
     if(((uintptr_t)base>>16)!=((uintptr_t)(base+SIZE-1)>>16))return;
@@ -325,10 +442,13 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
     BYTES(0xd9,0x79,0xfe);byte(pc+1);jump(0xc2,original);
     BYTES(0x78,0xfe);byte((pc+1)>>8);jump(0xc2,original);
     byte(0xe5);
-    if(pc>=0x4000){
+    if(pc>=0x4000 || v->kind==BIT_CHAIN){
         jump(0x11,s);BYTES(0xb7,0xed,0x52);jump(0xc2,miss);
     }
-    if(g_wrbase[pc>>14] || model==MCSE){
+    /* The mapped fetch guard above identifies a read-only CE archive
+     * address. CSE programming redirects to RAM and resets the JIT
+     * on unlock. RAM overlays and writable code still need all bytes. */
+    if(g_wrbase[pc>>14] || (v->kind==BIT_CHAIN?(uintptr_t)s>=0xc00000:model==MCSE)){
         /* Check every mutable byte on entry, including branch operands.
          * Overlap the last compare to stay within the guest block. */
         for(unsigned j=0;j<v->len;j+=3){
@@ -338,6 +458,8 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
         }
     }
     if(!translate(v,s,pc,c,room) || overflow)return;
+    if(*s==0xfd){fd_valid|=way;link_fd();return;}
+    Slot *slot=&slots[i];
     slot->op=*s;slot->original=original-1;
     if(i==used)used++;
     hand=(i+1)%SLOTS;
@@ -381,7 +503,19 @@ void jit_sample(const Z80 *c,int slice){
         learn_low(pc);return;
     }
     unsigned back=0;
-    if(*s==0x87){
+    if((*s&0xdf)==0xdd && s[1]==0xcb){
+        /* A sample may land in any pair. Recover the earliest adjacent
+         * pair without reading before this physical page. */
+        const uint8_t *start=s;
+        for(unsigned i=1;i<4 && start-base>=7;i++){
+            if(start[-6]==*s && bit_pair(start-6)==6)start-=6;
+            else if(start[-7]==*s && bit_pair(start-7)==7)start-=7;
+            else break;
+        }
+        if(start!=s || bit_pair(s))back=s-start;
+        else if(*s==0xfd && s[-3]==0x7e)back=3;
+        else return;
+    }else if(*s==0x87){
         while(back<10 && s[-(int)back-1]==0x87)back++;
     }else if(*s==0x10){
         int n=-2-(int8_t)s[1];
@@ -405,7 +539,9 @@ void jit_sample(const Z80 *c,int slice){
     unsigned h=(pc^(pc>>8))&63;
     if(score[h] && last[h]==s && ++score[h])return;
     Plan v={0};
-    if(!decode(&v,s,page))return;
+    if((*s&0xdf)==0xdd){
+        if(!bit_plan(&v,s,16384-(pc&16383),c))return;
+    }else if(!decode(&v,s,page))return;
     last[h]=s;score[h]=1;
     publish(&v,s,pc,c,slice);
 }

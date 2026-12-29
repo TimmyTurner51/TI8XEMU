@@ -1,5 +1,7 @@
 # TI8XEMU - jit-v2 native loop experiment
 
+[Indexed BIT translation and CEmu measurements](jit_v2_indexed_bit.md)
+
 [CE-side benchmarks and regression checks for lazy flags, grayscale and polling](jit_v2_results.md)
 
 This first section records the original desktop experiment. See [CE-side backend](#ce-side-backend) below for the on-calculator build.
@@ -85,7 +87,7 @@ Start with Fixed as the control. In this build the existing eZ80 + JIT menu choi
 
 ### Execution model
 
-The CE samples the guest PC between dispatches and translates selected sequences in its own RAM. Each of 16 slots has 320 bytes, including a five-byte local miss stub. An opcode can have one active entry at a time. Refreshing the code table removes the previous gate before writing a replacement. PC, mapped fetch, mutable code, data pages and cycle budget are checked as applicable. On a miss the original handler receives the consumed PC and fetch pointer. The normal dispatcher still accounts for the guest R register and elapsed time.
+The CE samples the guest PC between dispatches and translates selected sequences in its own RAM. Each of 16 slots has 320 bytes, including a five-byte local miss stub. Fourteen slots are shared, with one active entry per opcode. The other two let a straight IY test sequence and a forward JR path coexist. Refreshing the code table removes the previous gate before writing a replacement. PC, mapped fetch, mutable code, data pages and cycle budget are checked as applicable. On a miss the original handler receives the consumed PC and fetch pointer. The normal dispatcher still accounts for the guest R register and elapsed time.
 
 - Counted register loops use ADL for byte operations and 16-bit results with dead carry. For live carry the heuristic uses .SIS through 30 width-sensitive operations and short mode above that. This includes extra margin over the desktop experiment for checking the host interrupt state. The short path checks LD A,I before switching and declines when host interrupts are enabled. It saves MB, runs a bounded body without host calls or stack accesses, then restores ADL and MB.
 - A counted read/XOR/store loop can map HL and DE to full host pointers once when the guest pages and ranges are safe. Repeated sprite writes reuse the existing guarded stride kernel. Several additional templates cover RAM flag edits, subtract-and-branch and decrement-and-branch. Selected low-page CALL targets can use the existing leaf stubs.
