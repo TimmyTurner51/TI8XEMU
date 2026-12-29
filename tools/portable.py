@@ -16,7 +16,9 @@ def arithmetic(emit,load,save,flags):
          # Even a mirrored bank must not let the write touch code.
          'ld a,(ix+8)','sub b','and $3F','cp 3','jp c,plain_1a',
          'ld de,(_fast_write_bias+6)','ld a,d','or e','jp z,plain_1a',
-         'push hl','lea hl,iy','ld de,295','add hl,de','pop hl','jp c,plain_1a',
+         # Unconditional next_op below requires a strictly negative budget.
+         # Reject equality too, since eight groups consume 8 * 37 T.
+         'push hl','lea hl,iy','ld de,296','add hl,de','pop hl','jp c,plain_1a',
          # The dispatcher checked the first two bytes. ADD starts a
          # new chain, ADC takes carry from the guest. All later groups
          # must use ADC. Keep the initial carry outside the decode loop.
