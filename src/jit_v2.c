@@ -30,7 +30,26 @@ static bool overflow;
 static const uint8_t *last[64];
 static uint8_t score[64];
 
+/* Shared native kernels match the current byte stream at dispatch.
+ * These opcodes never own a sampled slot. Publish on the first Fast
+ * slice and restore the original table on core or mapping changes. */
+extern uint8_t v2_input[],v2_test[],v2_ed[];
+static uint8_t *input_old,*test_old,*ed_old;
+static void install_kernels(void){
+    if(input_old || ed_old)return;
+    if(model==MCSE){
+        test_old=jit_ops[0x3a];jit_ops[0x3a]=v2_test;
+        input_old=jit_ops[0xdb];jit_ops[0xdb]=v2_input;
+    }else{
+        ed_old=jit_ops[0xed];jit_ops[0xed]=v2_ed;
+    }
+}
+
 void jit_reset(void){
+    if(input_old)jit_ops[0xdb]=input_old;
+    if(test_old)jit_ops[0x3a]=test_old;
+    if(ed_old)jit_ops[0xed]=ed_old;
+    test_old=ed_old=input_old=NULL;
     while(used){
         Slot *s=&slots[--used];
         jit_ops[s->op]=s->original;
@@ -80,7 +99,7 @@ static void mapped(unsigned page,const uint8_t *base,bool write){
 }
 static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
 
-enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP };
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN };
 typedef struct {
     enum Kind kind;
     unsigned len,step;
@@ -88,6 +107,15 @@ typedef struct {
 } Plan;
 
 static bool decode(Plan *v,const uint8_t *s,unsigned page){
+    /* Keep flags live for ADC/SBC, but only write architectural F on
+     * the last operation. Do not displace a longer counted loop. */
+    if(*s>=0x80 && *s<0xb8 && !((*s&8) && *s<0xa0)){
+        unsigned n=0;
+        while(n<12 && s[n]>=0x80 && s[n]<0xb8 && (s[n]&7)!=6)n++;
+        if(n>=3 && s[n]!=0x10){
+            v->kind=ALU_RUN;v->len=n;return true;
+        }
+    }
     if(page==3 && s[0]==0x79 && (s[1]==0xae || s[1]==0xb6) &&
        s[2]==0x77 && s[3]==0x19 && s[4]==0x10 && s[5]==0xfa){
         v->kind=STRIDE;v->len=6;return true;
@@ -231,6 +259,13 @@ static void conditional(uint8_t op,uint16_t taken,uint16_t next,unsigned r,unsig
 
 static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     switch(v->kind){
+    case ALU_RUN:
+        /* No memory references or exits until all guest ALU operations
+         * have executed. Preserve only the final X/Y from A. */
+        reserve(4*v->len);byte(0xe1);
+        seq(jit_enter,21);seq(s,v->len);
+        jump(0xcd,jit_leave+18);
+        retire(pc+v->len,v->len,4*v->len);return true;
     case STRIDE:
         /* Existing mapped kernel handles both full and partial budgets. */
         BYTES(0xe1,0x3e);byte(s[1]);jump(0xc3,jit_stride);return true;
@@ -332,6 +367,7 @@ static void learn_low(uint16_t address){
 
 void jit_sample(const Z80 *c,int slice){
     if(slice<=0 || (model==MCSE && g_flash_unlocked))return;
+    install_kernels();
     if(phase++&3)return;
     uint16_t pc=c->pc;
     unsigned page=pc>>14,off=pc&16383;
@@ -345,7 +381,9 @@ void jit_sample(const Z80 *c,int slice){
         learn_low(pc);return;
     }
     unsigned back=0;
-    if(*s==0x10){
+    if(*s==0x87){
+        while(back<10 && s[-(int)back-1]==0x87)back++;
+    }else if(*s==0x10){
         int n=-2-(int8_t)s[1];
         if(n<1 || n>12)return;
         back=n;

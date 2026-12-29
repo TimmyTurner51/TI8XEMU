@@ -191,7 +191,7 @@ def extras(emit, end, load, save, flags):
          'ld a,(ix+7)','cp $11','jp z,stride_out','push_ed:','inc bc','jp do_ed')
 
     emit('do_ed:', 'call fetch','cp $5B','jp z,ed_91','cp $B0','jp z,short_ldir',
-         'cp $A0','jp z,ed_160','cp $52','jp z,ed_82','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $4D','jr nz,ed_other',
+         'cp $A0','jp z,ed_160','ed_tail:','cp $52','jp z,ed_82','cp $A3','jp z,io_send','cp $A2','jp z,io_receive','cp $4D','jr nz,ed_other',
          'ld a,(_g_int_line)','or a','jp nz,index_back',
          'ld a,(ix+29)','ld (ix+28),a','ld a,(ix+35)','or a','jr z,no_depth','dec (ix+35)',
          'no_depth:', 'call stack_pop','ld b,d','ld c,e','inc (ix+27)')

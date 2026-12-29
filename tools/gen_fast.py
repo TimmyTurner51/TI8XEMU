@@ -1,5 +1,6 @@
 """Generate the CE's fixed native opcode handlers. No guest bytes are executable."""
 from pathlib import Path
+import os
 import hotpaths
 paths=hotpaths.selected()
 from extended import extras
@@ -1002,20 +1003,24 @@ emit('extern _last_mono','extern _g_z','public _fast_dirty_mono','_fast_dirty_mo
      'mono_skip:','inc hl','inc c','djnz mono_scan','pop iy','pop ix','ret')
 # The dirty map is in LCD RAM order. Convert only changed rows to
 # display coordinates and duplicate exactly the visible 288 bytes.
-emit('public _fast_dirty_gray','_fast_dirty_gray:',
-     'xor a','ld (_g_dirty),a','ld hl,_g_row_dirty','ld bc,$4000',
-     'gray_scan:','ld a,(hl)','or a','jr z,gray_skip','ld (hl),0','push hl','push bc',
-     'ld a,(_g_z)','ld e,a','ld a,c','sub e','and 63',
-     'ld hl,12','ld h,c','mlt hl','ex de,hl',
-     'ld hl,_lcd_older','add hl,de','push hl',
-     'ld hl,_lcd_prev','add hl,de','push hl',
-     'ld hl,_g_fb','add hl,de','push hl',
-     'ld hl,240','ld h,a','mlt hl','add hl,hl','add hl,hl','ld de,$D41E10',
-     'add hl,de','push hl','call _fast_gray_line','pop hl','pop de','pop de','pop de',
-     'push hl','ld de,320','add hl,de','ex de,hl','pop hl','push hl',
-     'ld bc,288','ldir','ld hl,32','add hl,de','ex de,hl','pop hl',
-     'ld bc,288','ldir','pop bc','pop hl',
-     'gray_skip:','inc hl','inc c','djnz gray_scan','ret')
+if os.getenv("JIT_V2") == "1":
+    from v2kernels import dirty_gray
+    dirty_gray(emit)
+else:
+    emit('public _fast_dirty_gray','_fast_dirty_gray:',
+         'xor a','ld (_g_dirty),a','ld hl,_g_row_dirty','ld bc,$4000',
+         'gray_scan:','ld a,(hl)','or a','jr z,gray_skip','ld (hl),0','push hl','push bc',
+         'ld a,(_g_z)','ld e,a','ld a,c','sub e','and 63',
+         'ld hl,12','ld h,c','mlt hl','ex de,hl',
+         'ld hl,_lcd_older','add hl,de','push hl',
+         'ld hl,_lcd_prev','add hl,de','push hl',
+         'ld hl,_g_fb','add hl,de','push hl',
+         'ld hl,240','ld h,a','mlt hl','add hl,hl','add hl,hl','ld de,$D41E10',
+         'add hl,de','push hl','call _fast_gray_line','pop hl','pop de','pop de','pop de',
+         'push hl','ld de,320','add hl,de','ex de,hl','pop hl','push hl',
+         'ld bc,288','ldir','ld hl,32','add hl,de','ex de,hl','pop hl',
+         'ld bc,288','ldir','pop bc','pop hl',
+         'gray_skip:','inc hl','inc c','djnz gray_scan','ret')
 emit('extern _s_expand','public _fast_mono_line','_fast_mono_line:',
      'push ix','ld ix,0','add ix,sp','push iy','ld iy,(ix+6)',
      'ld de,(ix+9)','ld ix,(ix+12)','call mono_row','pop iy','pop ix','ret',
@@ -1056,6 +1061,9 @@ asm=entries
 table=['entry_'+name for name in table]
 from jit_templates import descriptors
 descriptors(emit,jit_meta,table)
+if os.getenv("JIT_V2") == "1":
+    from v2kernels import kernels
+    kernels(emit)
 emit('public _jit_ops','_jit_ops:','ops:')
 # Store signed differences modulo 2^24. Consecutive handlers have
 # recurring sizes, so ZX0 can compress the table without another
@@ -1106,7 +1114,6 @@ for line in charged:
         distance+=999 if line.strip().startswith(('db ','dw ','dl ')) else 5
     asm.append(line)
 # Optional extra symbols for the desktop timing report.
-import os
 if os.getenv('HOST_PROFILE'):
     for s in list(asm):
         if s.endswith(':') and s[0].isalpha():

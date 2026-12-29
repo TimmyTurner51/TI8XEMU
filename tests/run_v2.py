@@ -239,6 +239,55 @@ def device_checks(runner, image, symbols):
     print(f"On-calculator compiler verified {len(cases)} cases: {counts}")
 
 
+def kernel_checks(runner, image, symbols):
+    """Compare full fixed and accelerated CE dispatches, including port reads."""
+    cases = []
+    # Sweep every legal final register ALU, including ADC/SBC with
+    # carry from the preceding ADD. The R register wraps in long runs.
+    endings = [(0, f"alu{op:02x}", f"a987{op:02x}")
+               for op in range(0x80, 0xb8) if (op & 7) != 6]
+    for seed in SEEDS:
+        for model, name, code in endings + [
+            (0, "long", "87"*12),
+            (0, "shift", "87878787"),
+            (0, "carry", "818a9ca3abb5"),
+            (0, "copy", "eda078b1"),
+            (5, "test", "3a0082b72002"),
+            (5, "jump", "3a0082b7ca0a99"),
+            (5, "link", "db00e603fe031802"),
+            (5, "latch", "db09e6d92807cb77c481031802"),
+            (5, "poll-z", "db45e60328fa"),
+            (5, "poll-nz", "db45e60320fa"),
+        ]:
+            guest = bytes.fromhex(code).ljust(24, b"\x76")
+            state = bytearray(52)
+            state[:12] = bytes((0, 0x99, 0xd0, 0xff, seed, seed ^ 0x55, 0, seed,
+                                0x83, 1, 0x82, 0))
+            state[27] = 0xf7
+            data = bytes((seed + i*53) & 255 for i in range(512))
+            budgets = (12, 257) if name.startswith("alu") else (
+                11, 15, 16, 17, 23, 24, 25, 255, 256, 257, 300, 1024)
+            for budget in budgets:
+                case = len(cases)
+                line = (f"{case} {model} 0 0 {jit.DEST} {budget} {len(guest)} 0 0 "
+                        f"{state.hex()} {guest.hex()} {data.hex()}\n")
+                cases.append(((name, seed, budget), line))
+    def replay(mode):
+        proc = subprocess.run([runner, image, symbols, mode], text=True, stdout=subprocess.PIPE,
+                              timeout=90, input="".join(c[1] for c in cases), check=True)
+        return [line.split() for line in proc.stdout.splitlines()]
+    hits = {}
+    for (key, _), base, fast in zip(cases, replay("--plain"), replay("--kernels"), strict=True):
+        name, seed, budget = key
+        if base[0] != fast[0] or base[2] != fast[2] or base[4:] != fast[4:]:
+            raise ValueError(f"{key}: fixed {base[:4]} {base[4][:104]} "
+                             f"vs fast {fast[:4]} {fast[4][:104]}")
+        hits[name] = hits.get(name, 0) + int(fast[1])
+    if not all(hits.values()):
+        raise ValueError(f"missing coverage {hits}")
+    print(f"{len(cases)} fixed vs jit-v2 kernel cases matched")
+
+
 def run(core, image, symbols, tmp):
     source = (core / "cpu.c").read_text().replace("if (r->PC == watch_pc) sample_guest();", "")
     marker = "/* fetch opcode */"
@@ -253,6 +302,8 @@ def run(core, image, symbols, tmp):
                                                 symbols.read_text(), re.M)}
     if "_v2_pool" in sy:
         device_checks(runner, image, symbols)
+        if "v2_sample" in sy:
+            kernel_checks(runner, image, symbols)
     for bad, n, u in [("8910fd", 1, 1), ("d310fd", 1, 1), ("8110fc", 4, 1), ("1910fd", 8, 1),
                       ("1210fd", 1, 1), ("8110fd", 0, 1), ("8110fd", 7, 8),
                       ("19"*20+"8110e9", 16, 8)]:

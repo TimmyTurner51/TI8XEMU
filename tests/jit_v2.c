@@ -23,6 +23,8 @@ static unsigned heads,starts;
 /* In --device mode invoke the compiled CE functions using the CEdev ABI.
  * No desktop-generated machine code is injected on this path. */
 static unsigned device,reset_pc,sample,pool,done_pc,stage,room,change;
+static unsigned compare,model,latches,link_byte,reads;
+static unsigned probe[4],hits,port;
 static uint64_t start,first,last;
 static uint64_t now(void){return cpu.baseCycles+cpu.cycles;}
 static void fail(const char *why){
@@ -76,6 +78,20 @@ static void next_case(void){
             mem_poke_byte(0xd561ff+i,0xa5);
         }
     }
+    if(compare){
+        /* Private fixtures use a directly mapped bank and deterministic
+         * latches. Start the 32-bit read counter just before rollover. */
+        page(1,0xd4a000);
+        mem_poke_byte(dirty,1);
+        mem_poke_byte(model,mode);
+        port=mem_peek_byte(SRC+0x1901);
+        unsigned latch=mem_peek_byte(G+4);
+        mem_poke_byte(latches+port,latch);
+        mem_poke_byte(link_byte,latch);
+        word(reads+4*port,0xfffffd);
+        mem_poke_byte(reads+4*port+3,0xff);
+        hits=0;
+    }
     if(!device && mutation==1)mem_poke_byte(dst+0x1900+n-1,0);
     if(mutation==2)word(wrb+9,0);
     if(mutation==3)word(rdb+9,0);
@@ -94,6 +110,12 @@ static void next_case(void){
 static void result(void){
     if(!cpu.ADL || cpu.registers.MBASE!=0xd2 || cpu.registers.SPL!=SP+3 ||
        cpu.registers.IX!=0x345678 || cpu.registers.IY!=0x654321)fail("ABI mismatch");
+    if(compare){
+        printf("%u %u %u %llu ",id,hits,cpu.registers.HL&0xffffff,
+               (unsigned long long)(now()-start));
+        dump(G,52);dump(SRC+0x200,512);dump(dst+0x1ff,514);
+        dump(reads+4*port,4);putchar('\n');return;
+    }
     printf("%u %llu %llu %u %u %u %u %u %u ",id,(unsigned long long)(now()-start),
            (unsigned long long)(last-first),heads,starts,short_count,short_prefix,
            long_prefix,cpu.registers.HL&0xffffff);
@@ -116,6 +138,7 @@ void v2_observe(void){
         if(device && stage<2){
             word(SP,STOP);word(SP+3,G);
             cpu.registers.SPL=SP;
+            if(compare==1)stage=1;
             if(stage++==0){
                 word(SP+6,room);
                 cpu_flush(sample,true);
@@ -132,6 +155,8 @@ void v2_observe(void){
     }
     if(device){
         if(stage!=2)return;
+        if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
+                       pc==probe[2] || pc==probe[3]))hits++;
         if(pc==pool)heads++;
         if(pc==done_pc)starts++;
         if(!cpu.ADL)short_count++;
@@ -153,7 +178,9 @@ void v2_observe(void){
     if(pc==end && !cpu.PREFIX && !cpu.SUFFIX)last=now();
 }
 int main(int argc,char **argv){
-    device=argc==4 && !strcmp(argv[3],"--device");
+    if(argc==4 && !strcmp(argv[3],"--plain"))compare=1;
+    if(argc==4 && !strcmp(argv[3],"--kernels"))compare=2;
+    device=compare || (argc==4 && !strcmp(argv[3],"--device"));
     if(argc!=3+(int)device || emu_load(EMU_DATA_IMAGE,argv[1])!=EMU_STATE_VALID)return 2;
     FILE *f=fopen(argv[2],"r");
     if(!f)return 3;
@@ -173,10 +200,20 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_jit_sample"))sample=v;
         if(!strcmp(key,"_v2_pool"))pool=v;
         if(!strcmp(key,"_jit_done"))done_pc=v;
+        if(!strcmp(key,"_model"))model=v;
+        if(!strcmp(key,"_g_portreg"))latches=v;
+        if(!strcmp(key,"_g_link_data"))link_byte=v;
+        if(!strcmp(key,"_g_port_reads"))reads=v;
+        if(!strcmp(key,"v2_sample"))probe[0]=v;
+        if(!strcmp(key,"v2_test_read"))probe[1]=v;
+        if(!strcmp(key,"v2_move"))probe[2]=v;
+        if(!strcmp(key,"v2_mask"))probe[3]=v;
     }
     fclose(f);
     if(!frame || !fast || !rdb || !wrb || !rb || !wb || !dirty || !core)return 4;
     if(device && (!reset_pc || !sample || !pool || !done_pc))return 6;
+    if(compare && (!model || !latches || !link_byte || !reads ||
+                   !probe[0] || !probe[1] || !probe[2] || !probe[3]))return 8;
     emu_set_run_rate(1000);
     emu_keypad_event(6,0,true);
     emu_run(50);

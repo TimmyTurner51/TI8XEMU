@@ -82,8 +82,13 @@ def native(emit):
     # Current, previous and older are independent 1bpp planes. Compute
     # the two planes of their sum, then expand each four-pixel half
     # through the same color table as the portable blitter.
-    emit('public _fast_gray_line','_fast_gray_line:','push ix','ld ix,0','add ix,sp',
-         'push iy','ld de,(ix+6)','exx','ld hl,(ix+9)','ld b,12',
+    import os
+    halves = os.getenv("JIT_V2") == "1"
+    emit('public _fast_gray_line','_fast_gray_line:')
+    if halves:
+        emit('ld a,12','gray_width:')
+    emit('push ix','ld ix,0','add ix,sp',
+         'push iy','ld de,(ix+6)','exx','ld hl,(ix+9)','ld b,a' if halves else 'ld b,12',
          'ld iy,(ix+12)','ld ix,(ix+15)',
          'gray_byte:','ld d,(hl)','inc hl','ld e,(ix+0)','inc ix','ld c,(iy+0)','inc iy',
          'ld a,c','xor e',"ex af,af'",'ld a,c','and e','ld c,a',"ex af,af'",
@@ -184,16 +189,26 @@ def native(emit):
     # pixels. Compare with the oldest plane before advancing history.
     # ADL loads here are exactly three bytes and stay inside the row.
     for i in range(0,12,3):
+        if halves and i == 6:
+            emit('push bc','ld b,0')
         emit('ld de,(hl)','push de')
         for j in range(i,i+3):
             emit('exx','ld a,(de)','xor (hl)','and c','xor (hl)',
                  'inc de','inc hl','exx','ld c,a',f'xor (ix+{j})',
                  'or b','ld b,a','ld (hl),c','inc hl')
         emit(f'ld de,(iy+{i})',f'ld (ix+{i}),de','pop de',f'ld (iy+{i}),de')
+    if halves:
+        # The framebuffer update also computes dirty spans, with no
+        # second pass through the history planes. Preserve earlier writes.
+        emit('pop de','xor a','sub d','sbc a,a','and 2','ld c,a',
+             'xor a','sub b','sbc a,a','and 4','or c','ld b,a')
     emit('exx','ld a,b','or a','exx','jr z,history_done',
-         'pop de','ld a,b','or a','jr z,history_clean',
-         'ld a,1','ld (de),a','ld (_g_dirty),a',
-         'history_clean:','inc de','lea ix,ix+12','lea iy,iy+12',
+         'pop de','ld a,b','or a','jr z,history_clean')
+    if halves:
+        emit('ld a,(de)','or b','ld (de),a','ld a,1','ld (_g_dirty),a')
+    else:
+        emit('ld a,1','ld (de),a','ld (_g_dirty),a')
+    emit('history_clean:','inc de','lea ix,ix+12','lea iy,iy+12',
          'exx','pop af','dec b','jr z,history_last','rr c','push af',
          'exx','push de','jp history_row','history_last:','exx',
          'history_done:','ld a,b','pop iy','pop ix','ret')

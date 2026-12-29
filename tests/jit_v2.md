@@ -1,5 +1,7 @@
 # TI8XEMU - jit-v2 native loop experiment
 
+[CE-side benchmarks and regression checks for lazy flags, grayscale and polling](jit_v2_results.md)
+
 This first section records the original desktop experiment. See [CE-side backend](#ce-side-backend) below for the on-calculator build.
 
 The desktop compiler emits eZ80 machine code for guarded Z80 loops. The headless CEmu test calls those blocks using the fixed dispatcher's stack convention and measures execution on the simulated CE. The launcher and its default core are unchanged.
