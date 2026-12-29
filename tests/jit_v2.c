@@ -24,6 +24,7 @@ static unsigned heads,starts;
  * No desktop-generated machine code is injected on this path. */
 static unsigned device,reset_pc,sample,pool,done_pc,stage,room,change;
 static unsigned compare,model,latches,link_byte,reads;
+static unsigned bulk,tail,subword,push_af,pop_af,int_line,carry,scan,finish;
 static unsigned probe[4],hits,port,bit_exit,or_exit,resample;
 static uint64_t start,first,last;
 static uint64_t now(void){return cpu.baseCycles+cpu.cycles;}
@@ -84,6 +85,23 @@ static void next_case(void){
         page(1,0xd4a000);
         mem_poke_byte(dirty,1);
         mem_poke_byte(model,mode);
+        if(begin==32){
+            mem_poke_byte(int_line,end==2);
+            if(mem_peek_byte(G+1)==0x19 || mem_peek_byte(G+1)==0x59){
+                /* Synthetic low ROM with SP in the mapped high page. */
+                page(0,0xd4a000);
+                for(unsigned j=0;j<n;j++)
+                    mem_poke_byte(0xd4b900+j,mem_peek_byte(SRC+0x1900+j));
+                word(wrb,0);word(wb,0);
+                word(dst+0x2d0,0x191e);
+                if(mem_peek_byte(G+1)==0x59){
+                    word(wrb+3,0);word(wb+3,0);
+                    unsigned length=mem_peek_byte(G+26);
+                    for(unsigned j=0;j<length;j++)mem_poke_byte(0xd4b800+j,0x2b);
+                    mem_poke_byte(0xd4b800+length,0xc9);
+                }
+            }
+        }
         port=mem_peek_byte(SRC+0x1901);
         unsigned latch=mem_peek_byte(G+4);
         mem_poke_byte(latches+port,latch);
@@ -115,6 +133,7 @@ static void result(void){
         printf("%u %u %u %llu ",id,hits,cpu.registers.HL&0xffffff,
                (unsigned long long)(now()-start));
         dump(G,52);dump(SRC+0x200,512);dump(dst+0x1ff,514);
+        if(begin==32)dump(SRC+0x1900,32);
         dump(reads+4*port,4);putchar('\n');return;
     }
     printf("%u %llu %llu %u %u %u %u %u %u ",id,(unsigned long long)(now()-start),
@@ -156,8 +175,8 @@ void v2_observe(void){
                 if(compare && begin){
                     /* Change one assumption between sampling and dispatch.
                      * The control runner receives the same edit. */
-                    if(end==1)mem_poke_byte(SRC+0x1900+begin-1,0x76);
-                    if(end==2)mem_poke_byte(G+22,4);
+                    if(end==1)mem_poke_byte(SRC+0x1900+(begin==32?2:begin-1),0x76);
+                    if(end==2 && begin!=32)mem_poke_byte(G+22,4);
                     if(end==3)mem_poke_byte(SRC+0x2ff,0x80);
                     if(end==4){page(3,0xd56000);mem_poke_byte(dirty,1);}
                     if(end>=5)mem_poke_byte(G,end==5?0:13);
@@ -174,7 +193,10 @@ void v2_observe(void){
     if(device){
         if(stage!=2)return;
         if(compare && begin){
-            if(pc==bit_exit || pc==or_exit)hits++;
+            if(begin==32){
+                if(pc==bulk || pc==tail || pc==subword ||
+                   pc==push_af || pc==pop_af || pc==carry || pc==scan || pc==finish)hits++;
+            }else if(pc==bit_exit || pc==or_exit)hits++;
         }else if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
                              pc==probe[2] || pc==probe[3]))hits++;
         if(pc==pool)heads++;
@@ -221,6 +243,15 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_v2_pool"))pool=v;
         if(!strcmp(key,"_v2_bit_exit"))bit_exit=v;
         if(!strcmp(key,"_v2_or_exit"))or_exit=v;
+        if(!strcmp(key,"_v2_finish"))finish=v;
+        if(!strcmp(key,"_v2_carry"))carry=v;
+        if(!strcmp(key,"_v2_compare"))scan=v;
+        if(!strcmp(key,"_v2_ldi"))bulk=v;
+        if(!strcmp(key,"_v2_ret"))tail=v;
+        if(!strcmp(key,"_jit_short_de"))subword=v;
+        if(!strcmp(key,"_v2_save"))push_af=v;
+        if(!strcmp(key,"_v2_restore"))pop_af=v;
+        if(!strcmp(key,"_g_int_line"))int_line=v;
         if(!strcmp(key,"_jit_done"))done_pc=v;
         if(!strcmp(key,"_model"))model=v;
         if(!strcmp(key,"_g_portreg"))latches=v;

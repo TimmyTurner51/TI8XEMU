@@ -2,6 +2,73 @@
 
 
 def kernels(emit):
+    # The carry exit performs a real conditional return. On the other
+    # two paths the ADD flags die at CP. DE retains the summed address.
+    emit('public _v2_carry','_v2_carry:','jp ret_cc_take',
+         'public _v2_compare','_v2_compare:','ld (ix+4),a',
+         'ld hl,0','ld h,(ix+10)','ld l,(ix+11)','ld d,(ix+8)','ld e,(ix+9)',
+         'add.sis hl,de','ld de,0','ld d,h','ld e,l','call read',
+         'ld l,a','ld a,(ix+4)','cp l','ret nz',
+         'ld (ix+10),d','ld (ix+11),e','and $28','or $42','ld (ix+5),a','xor a','ret',
+         'public _v2_step','_v2_step:','ex de,hl','ld (ix+7),a','ld e,a',
+         'ld d,(ix+6)','or a','sbc.sis hl,de','ld (ix+10),h','ld (ix+11),l',
+         'ld a,h','jp cold_flags')
+
+    # BC holds the return address left on the guest stack. The read
+    # must precede the write in case HL aliases the stack slot.
+    emit('public _v2_loop','_v2_loop:','ex de,hl','ld (ix+7),a','ld e,a',
+         'ld d,(ix+6)','or a','sbc.sis hl,de','ld de,0','ld d,h','ld e,l',
+         'call read','push de','ld de,0','ld d,(ix+3)','ld e,(ix+2)',
+         'ld hl,(_fast_write_bias+9)','add hl,de','dec hl','ld (hl),b',
+         'dec hl','ld (hl),c','pop hl','ret')
+
+    # The prior six fetches used 54 ticks. For pending interrupts
+    # resume directly at EI with its original fetch pointer and PC+1.
+    emit('public _v2_finish','_v2_finish:','xor a','ld (ix+28),a','ld (ix+29),a',
+         'exx','ld a,6','add a,d','ld d,a','ld c,54','add iy,bc','exx',
+         'ld a,(_g_int_line)','or a','jp nz,do_ei','ld (ix+28),1','ld (ix+29),1',
+         'exx','inc d','ld c,4','add iy,bc','exx','jp op_c9')
+
+    # Sampled LDIs share one mapped copy. BC is the run length,
+    # independent of the guest counter (which may wrap through zero).
+    emit('public _v2_ret','_v2_ret:','jp op_c9',
+         'public _v2_ldi','_v2_ldi:',
+         'ld h,(ix+6)','ld l,(ix+7)','or a','sbc.sis hl,bc',
+         'ld (ix+6),h','ld (ix+7),l','ld a,(ix+5)','and $C1','ld e,a',
+         'ld a,h','or l','jr z,v2_no_pv','set 2,e','v2_no_pv:','push de')
+    for off,bias in ((10,'read'),(8,'write')):
+        emit('ld hl,0',f'ld h,(ix+{off})',f'ld l,(ix+{off+1})',
+             f'ld de,(_fast_{bias}_bias+6)','push hl','add.sis hl,bc',
+             f'ld (ix+{off}),h',f'ld (ix+{off+1}),l','pop hl','add hl,de')
+        if off==10:
+            emit('push hl')
+    emit('ex de,hl','pop hl','ldir','dec de','ld a,(de)','add a,(ix+4)',
+         'ld h,a','and 8','bit 1,h','jr z,v2_xy','or $20','v2_xy:',
+         'pop de','or e','ld (ix+5),a','ret')
+
+    # POP AF / EI / RET. Keep pending interrupts and EI delay on
+    # the ordinary path. All three bytes fit the mapped fetch window.
+    emit('public _v2_save','public _v2_restore')
+    emit('public _v2_pop','_v2_pop:','exx','inc hl','ld a,(hl)','cp $FB',
+         'jr nz,v2_pop_miss','inc hl','ld a,(hl)','dec hl','cp $C9',
+         'jr nz,v2_pop_miss','ld a,(_g_int_line)','or a','jr nz,v2_pop_miss',
+         'push hl','lea hl,iy','ld de,23','add hl,de','pop hl','jr nc,_v2_restore','jr v2_pop_miss',
+         '_v2_restore:','call stack_pop','ld (ix+4),d','ld (ix+5),e',
+         'ld (ix+28),1','ld (ix+29),1','exx','inc d','inc d',
+         'ld c,14','add iy,bc','exx','jp op_c9',
+         'v2_pop_miss:','dec hl','jp op_f1')
+
+    # DI / PUSH AF followed by IN n. The push cannot alias the
+    # following instruction in fixed ROM. Enter the input kernel
+    # after EXX and preserve the actual two-byte stack write.
+    emit('public _v2_di','_v2_di:','exx','ld a,b','cp $3F','jp nc,do_di',
+         'ld a,(ix+3)','cp $C1','jp c,do_di','ld a,iyh','inc a','jp z,do_di',
+         'inc hl','ld a,(hl)','cp $F5','jp nz,do_di','inc hl','ld a,(hl)',
+         'cp $DB','jr z,_v2_save','jp do_di','_v2_save:','xor a','ld (ix+28),a','ld (ix+29),a',
+         'push hl','ld h,(ix+4)','ld l,(ix+5)','call stack_push_hl','pop hl',
+         'inc bc','inc bc','exx','inc d','inc d','ld c,15','add iy,bc',
+         'jp _v2_input')
+
     # Taken branch after OR A. Preserve parity and take X/Y from A.
     emit('public _v2_or_exit','_v2_or_exit:',
          'ld (ix+24),e','ld (ix+25),d','push af','pop de',
@@ -98,7 +165,9 @@ def kernels(emit):
     # Restrict the write to direct RAM and exclude aliasing code pages.
     emit('public _v2_ed','_v2_ed:','exx','inc hl','ld a,(hl)','inc.sis bc',
          'cp $5B','jp z,ed_91','cp $B0','jp z,short_ldir',
-         'cp $A0','jp nz,ed_tail','ld a,b','cp $1A','jp z,copy_decimal','inc hl','ld a,(hl)','cp $78','jr nz,v2_ed_three',
+         'cp $A0','jp nz,ed_tail','dec hl','dec.sis bc',
+         'public _v2_gate','_v2_gate:','jp v2_default',
+         'public _v2_normal','_v2_normal:','exx','v2_default:','inc hl','inc.sis bc','ld a,b','cp $1A','jp z,copy_decimal','inc hl','ld a,(hl)','cp $78','jr nz,v2_ed_three',
          'inc hl','ld a,(hl)','cp $B1','jr nz,v2_ed_three',
          'ld a,b','sub (ix+8)','and $3F','cp 2','jr c,v2_ed_three',
          'cp $3F','jr z,v2_ed_three','ld a,(ix+8)','and $C0','cp $80','jr nz,v2_ed_three',

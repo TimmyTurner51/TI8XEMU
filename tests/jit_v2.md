@@ -1,5 +1,7 @@
 # TI8XEMU - jit-v2 native loop experiment
 
+[Native copies, arithmetic and stack benchmarks](jit_v2_copy.md)
+
 [Indexed BIT translation and CEmu measurements](jit_v2_indexed_bit.md)
 
 [CE-side benchmarks and regression checks for lazy flags, grayscale and polling](jit_v2_results.md)

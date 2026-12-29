@@ -33,13 +33,16 @@ static const uint8_t *last[64];
 static uint8_t score[64];
 
 /* Shared native kernels match the current byte stream at dispatch.
- * These opcodes never own a sampled slot. Publish on the first Fast
+ * A sampled gate may chain back to one of these. Publish on the first Fast
  * slice and restore the original table on core or mapping changes. */
-extern uint8_t v2_input[],v2_test[],v2_ed[];
-static uint8_t *input_old,*test_old,*ed_old;
+extern uint8_t v2_input[],v2_test[],v2_ed[],v2_pop[],v2_di[],v2_ldi[],v2_ret[];
+extern uint8_t v2_gate[],v2_normal[],v2_carry[],v2_compare[],v2_step[],v2_loop[],v2_finish[];
+static uint8_t *input_old,*test_old,*ed_old,*pop_old,*di_old;
 static void install_kernels(void){
     if(input_old || ed_old)return;
     if(model==MCSE){
+        pop_old=jit_ops[0xf1];jit_ops[0xf1]=v2_pop;
+        di_old=jit_ops[0xf3];jit_ops[0xf3]=v2_di;
         test_old=jit_ops[0x3a];jit_ops[0x3a]=v2_test;
         input_old=jit_ops[0xdb];jit_ops[0xdb]=v2_input;
     }else{
@@ -47,17 +50,31 @@ static void install_kernels(void){
     }
 }
 
+/* Route only ED A0 through the sampled gate. Other ED instructions
+ * bypass it entirely. The branch operand is patched between slices. */
+static void route(uint8_t op,uint8_t *entry){
+    if(op==0xed && ed_old){
+        uint8_t *body=entry+1;
+        memcpy(v2_gate+1,&body,3);
+    }else jit_ops[op]=entry;
+}
+
 void jit_reset(void){
     if(fd_old)jit_ops[0xfd]=fd_old;
     fd_old=NULL;fd_valid=0;
+    /* A sampled ED entry can sit on top of the shared copy handler.
+     * Unwind in reverse installation order. */
+    while(used){
+        Slot *s=&slots[--used];
+        route(s->op,s->original);
+    }
+    if(pop_old)jit_ops[0xf1]=pop_old;
+    if(di_old)jit_ops[0xf3]=di_old;
+    pop_old=di_old=NULL;
     if(input_old)jit_ops[0xdb]=input_old;
     if(test_old)jit_ops[0x3a]=test_old;
     if(ed_old)jit_ops[0xed]=ed_old;
     test_old=ed_old=input_old=NULL;
-    while(used){
-        Slot *s=&slots[--used];
-        jit_ops[s->op]=s->original;
-    }
     memset(score,0,sizeof score);
     jit_leaf_kind=0;jit_target[1]=0;
     jit_bit_hi[1]=0xff;jit_bit_tag[1]=0;
@@ -103,7 +120,7 @@ static void mapped(unsigned page,const uint8_t *base,bool write){
 }
 static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
 
-enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN };
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN, LDI_RUN, COUNTER, SCAN_WORD, READ_CLEAR };
 typedef struct {
     enum Kind kind;
     unsigned len,step;
@@ -149,7 +166,42 @@ static bool bit_plan(Plan *v,const uint8_t *s,unsigned left,const Z80 *c){
     return v->width>=2;
 }
 
+static bool test_word(const uint8_t *s){
+    return *s==0xeb && s[1]==0x21 && s[4]==0xb7 && s[5]==0xed &&
+           s[6]==0x52 && (s[7]==0xda || s[7]==0xd2);
+}
+
 static bool decode(Plan *v,const uint8_t *s,unsigned page){
+    /* Load a latch and clear a bit in the same critical section.
+     * Only immutable low ROM can embed both data operands. */
+    if(*s==0x21 && !page && !g_wrbase[0] && model==MCSE &&
+       (s[2]&0xc0)==0x80 && s[3]==0xf3 && s[4]==0x7e && s[5]==0x36 &&
+       s[7]==0xfd && s[8]==0xcb && (s[10]&0x87)==0x86 &&
+       s[11]==0xfb && s[12]==0xc9){
+        v->kind=READ_CLEAR;v->len=13;return true;
+    }
+    /* RET C / ADD HL,DE / LD A,(nn) / CP (HL) / JR Z /
+     * LD C,n / OR A / SBC HL,BC / JR. */
+    if(*s==0xd8 && s[1]==0x19 && s[2]==0x3a && (s[4]&0xc0)==0x80 &&
+       s[5]==0xbe && s[6]==0x28 && s[8]==0x0e && s[10]==0xb7 &&
+       s[11]==0xed && s[12]==0x42 && s[13]==0x18){
+        v->len=15;v->kind=SCAN_WORD;return true;
+    }
+    if(*s==0xed && s[1]==0xa0){
+        /* The sampler guarantees at least 20 bytes. Longer runs can
+         * resume at another LDI without losing the intermediate PV. */
+        while(v->width<9 && word(s+v->len)==0xa0ed){
+            v->width++;v->len+=2;
+        }
+        if(v->width<2)return false;
+        if(s[v->len]==0xc9)v->len++;
+        else if(!page && s[v->len]==0xed && s[v->len+1]==0xa0)return false;
+        v->kind=LDI_RUN;return true;
+    }
+    if(*s==0x2a && (s[3]==0x23 || s[3]==0x2b) && s[4]==0x22 &&
+       word(s+1)==word(s+5) && (s[7]==0xc9 || test_word(s+7))){
+        v->kind=COUNTER;v->len=s[7]==0xc9?8:17;return true;
+    }
     /* Keep flags live for ADC/SBC, but only write architectural F on
      * the last operation. Do not displace a longer counted loop. */
     if(*s>=0x80 && *s<0xb8 && !((*s&8) && *s<0xa0)){
@@ -167,8 +219,7 @@ static bool decode(Plan *v,const uint8_t *s,unsigned page){
        (s[6]&0x87)==0x86 && page<2 && g_wrbase[2] && g_wrbase[2]==g_rdbase[2]){
         v->kind=CLEAR_BIT;v->len=7;return true;
     }
-    if(*s==0xeb && s[1]==0x21 && s[4]==0xb7 && s[5]==0xed && s[6]==0x52 &&
-       (s[7]==0xda || s[7]==0xd2)){
+    if(test_word(s)){
         v->kind=SUB_JP;v->len=10;return true;
     }
     if(*s==0x1b && s[1]==0xeb && s[2]==0x35 && s[3]==0xf2 &&
@@ -355,6 +406,13 @@ static bool bit_chain(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c){
     return true;
 }
 
+/* The caller reserves the RET too. Keep normal stack mapping and
+ * word-wrap behavior by entering the RET body directly. */
+static void tail_ret(unsigned m1,unsigned ticks){
+    BYTES(0xdd,0x7e,27,0xc6);byte(m1);BYTES(0xdd,0x77,27);
+    op(0x11,ticks);BYTES(0xfd,0x19);jump(0xc3,v2_ret);
+}
+
 static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsigned room){
     switch(v->kind){
     case BIT_CHAIN:return bit_chain(v,s,pc,c);
@@ -383,6 +441,99 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
         jump(0x21,g_wrbase[2]+(addr&16383));byte(0xcb);byte(s[6]);
         BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
         retire(pc+7,4,40);return true;
+    }
+    case READ_CLEAR:{
+        unsigned latch=word(s+1);
+        uint16_t addr=c->iy+(int8_t)s[9];
+        const uint8_t *base=g_rdbase[2];
+        if((addr>>14)!=2 || !base || g_wrbase[2]!=base)return false;
+        mapped(2,base,true);expect(22,c->iy);expect(23,c->iy>>8);
+        reserve(68);byte(0xe1);
+        jump(0x21,base+(latch&16383));
+        BYTES(0x7e,0xdd,0x77,4,0x36);byte(s[6]);
+        BYTES(0xdd,0x36,10);byte(latch>>8);BYTES(0xdd,0x36,11);byte(latch);
+        jump(0x21,base+(addr&16383));byte(0xcb);byte(s[10]);
+        BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
+        jump(0x21,s+11);op(1,pc+12);jump(0xc3,v2_finish);return true;
+    }
+    case SCAN_WORD:{
+        if(!g_rdbase[2])return false;
+        /* If JR loops through LD A,(HL) and a tiny DEC HL leaf,
+         * inline the CALL, preserving its exact stack residue. */
+        unsigned n=0;
+        if((pc>>14)==1 && !g_wrbase[1] && !g_wrbase[0] && g_rdbase[0] &&
+           g_wrbase[3] && g_rdbase[3]==g_wrbase[3] && s[14]==0xe9 &&
+           s[-8]==0x7e && s[-7]==0xcd && s[-4]==0xe6 &&
+           word(s-2)==0x52ed && word(s-6)<0x3ff0){
+            const uint8_t *leaf=g_rdbase[0]+word(s-6);
+            while(n<12 && leaf[n]==0x2b)n++;
+            if(leaf[n]!=0xc9)n=0;
+        }
+        if(!n && s[14]==0xe9)return false; /* keep the fixed inline leaf */
+        mapped(2,g_rdbase[2],false);
+        if(n){
+            mapped(0,g_rdbase[0],false);mapped(3,g_wrbase[3],true);
+            BYTES(0xdd,0x7e,3,0xfe,0xc1);jump(0xda,miss);
+        }
+        reserve(n?137+6*n:81);byte(0xe1);
+        BYTES(0xdd,0xcb,5,0x46);jump(0xc2,v2_carry);
+        jump(0x3a,g_rdbase[2]+(word(s+3)&16383));
+        jump(0xcd,v2_compare);
+        byte(0xca);uint8_t *match=p;literal(0);
+        byte(0x3e);byte(s[9]);
+        if(n){
+            op(1,pc-4);jump(0xcd,v2_loop);
+            BYTES(0xe6);byte(s[-3]);BYTES(0xdd,0x77,4);
+            op(0x11,-n);BYTES(0x40,0x19,0xdd,0x56,8,0xdd,0x5e,9,0xb7);
+            jump(0xcd,jit_short_de);
+            retire(pc,16+n,137+6*n);
+        }else{
+            jump(0xcd,v2_step);
+            retire(pc+15+(int8_t)s[14],10,81);
+        }
+        if(overflow)return false;
+        memcpy(match,&p,3);
+        retire(pc+8+(int8_t)s[7],5,48);
+        return true;
+    }
+    case LDI_RUN:{
+        unsigned n=v->width;
+        if(!g_rdbase[2] || g_wrbase[2]!=g_rdbase[2])return false;
+        mapped(2,g_wrbase[2],true);
+        reserve(16*n+(v->len&1?10:0));
+        /* Both endpoints stay in one direct page. Exclude stores
+         * near the instruction stream even for bank aliases. */
+        BYTES(0xdd,0x7e,10,0xd6,0x80,0xfe,0x3f);jump(0xd2,miss);
+        BYTES(0xdd,0x7e,8,0xd6,0x80,0xfe,0x3f);jump(0xd2,miss);
+        if(pc>=0x4000){
+            BYTES(0xd6);byte((pc>>8)-1);BYTES(0xe6,0x3f,0xfe,3);jump(0xda,miss);
+        }
+        byte(0xe1);op(1,n);jump(0xcd,v2_ldi);
+        if(v->len&1)tail_ret(2*n,16*n);
+        else retire(pc+2*n,2*n,16*n);
+        return true;
+    }
+    case COUNTER:{
+        /* LD HL,(nn) / INC or DEC HL / LD (nn),HL. A 24-bit
+         * load needs one spare readable byte. Store exactly two. */
+        uint16_t addr=word(s+1);
+        const uint8_t *base=g_rdbase[2];
+        if(!base || base!=g_wrbase[2] || addr<0x8000 || addr>0xbffd ||
+           (pc>=0x4000 && ((addr-pc+1)&16383)<=v->len))return false;
+        const uint8_t *ptr=base+(addr&16383);
+        mapped(2,base,true);
+        reserve(v->len==8?48:81);byte(0xe1);
+        byte(0xed);jump(0x5b,ptr);
+        BYTES(0x40);byte(s[3]==0x23?0x13:0x1b);
+        jump(0x21,ptr);BYTES(0x73,0x23,0x72);
+        if(v->len==8){
+            BYTES(0xdd,0x72,10,0xdd,0x73,11);
+            tail_ret(3,38);return true;
+        }
+        BYTES(0xdd,0x7e,4,0xb7);
+        op(0x21,word(s+9));jump(0xcd,jit_short_de);
+        BYTES(0xdd,0xcb,5,0x46);
+        conditional(s[14]==0xda?0xc2:0xca,word(s+15),pc+17,9,81,81);return true;
     }
     case SUB_JP:
         /* EX DE,HL / LD HL,nn / OR A / SBC HL,DE / JP C or NC,nn.
@@ -432,8 +583,8 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
     }else{
         for(;i<used;i++)if(slots[i].op==*s)break;
         if(i==SLOTS)i=hand;
-        if(i<used)jit_ops[slots[i].op]=slots[i].original;
-        original=jit_ops[*s]+1;
+        if(i<used)route(slots[i].op,slots[i].original);
+        original=(*s==0xed && ed_old?v2_normal:jit_ops[*s])+1;
     }
     uint8_t *base=v2_pool[i];
     p=base;limit=miss=base+SIZE-5;overflow=false;
@@ -442,7 +593,7 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
     BYTES(0xd9,0x79,0xfe);byte(pc+1);jump(0xc2,original);
     BYTES(0x78,0xfe);byte((pc+1)>>8);jump(0xc2,original);
     byte(0xe5);
-    if(pc>=0x4000 || v->kind==BIT_CHAIN){
+    if(pc>=0x4000 || v->kind==READ_CLEAR || v->kind==BIT_CHAIN || v->kind==LDI_RUN || v->kind==COUNTER){
         jump(0x11,s);BYTES(0xb7,0xed,0x52);jump(0xc2,miss);
     }
     /* The mapped fetch guard above identifies a read-only CE archive
@@ -463,7 +614,7 @@ static void publish(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,unsi
     slot->op=*s;slot->original=original-1;
     if(i==used)used++;
     hand=(i+1)%SLOTS;
-    jit_ops[*s]=base;
+    route(*s,base);
 }
 
 /* A sampled CALL can share a low-page leaf across all its callers.
@@ -527,7 +678,7 @@ void jit_sample(const Z80 *c,int slice){
     }else if(*s==0x36 && s[-1]==0x7e)back=1;
     else if(*s==0xfd && s[-3]==0x7e)back=3;
     else if(*s==0xfb && s[-7]==0x7e)back=7;
-    else if(*s==0x21 && s[4]==0x7e && s[3]==0xf3){pc+=4;s+=4;}
+    else if(*s==0x21 && s[4]==0x7e && s[3]==0xf3 && (page || model!=MCSE)){pc+=4;s+=4;}
     else if(*s==0x21 && s[-1]==0xeb)back=1;
     else if(*s==0xb7 && s[-4]==0xeb)back=4;
     else if(*s==0xed && s[-5]==0xeb)back=5;
@@ -535,6 +686,27 @@ void jit_sample(const Z80 *c,int slice){
     else if(*s==0xeb && s[-1]==0x1b && s[1]==0x35)back=1;
     else if(*s==0x35 && s[-2]==0x1b)back=2;
     else if(*s==0xf2 && s[-3]==0x1b)back=3;
+    if(*s==0xed && s[1]==0xa0 && page==0){
+        /* Multiple entry points share a trailing RET. Favor the
+         * longest suffix that fits a single bounded translation. */
+        unsigned n=0;
+        while(n<16 && off+2*n+1<16384 && word(s+2*n)==0xa0ed)n++;
+        if(n<16 && off+2*n<16384 && s[2*n]==0xc9){
+            while(n<9 && off>=2 && word(s-2)==0xa0ed){off-=2;s-=2;pc-=2;n++;}
+            if(n>9){s+=2*(n-9);pc+=2*(n-9);}
+        }
+        back=0;
+    }else if(!page && model==MCSE && (*s==0xf3 || *s==0x21 || *s==0x7e || *s==0xfb)){
+        unsigned delta=*s==0xf3?3:*s==0x21?0:*s==0x7e?4:11;
+        const uint8_t *head=s-delta;
+        if(head[0]==0x21 && head[3]==0xf3 && head[4]==0x7e && head[5]==0x36 &&
+           head[7]==0xfd && head[11]==0xfb && head[12]==0xc9)back=delta;
+    }else if(*s==0x19 && s[-1]==0xd8)back=1;
+    else if(*s==0x3a && s[-2]==0xd8 && s[-1]==0x19)back=2;
+    else if((*s==0x23 || *s==0x2b) && s[-3]==0x2a && s[1]==0x22)back=3;
+    else if(*s==0x22 && s[-4]==0x2a && (s[-1]==0x23 || s[-1]==0x2b))back=4;
+    else if(back<=7 && s[-(int)back]==0xeb && s[-(int)back-7]==0x2a &&
+            s[-(int)back-3]==0x22 && (s[-(int)back-4]==0x23 || s[-(int)back-4]==0x2b))back+=7;
     pc-=back;s-=back;
     unsigned h=(pc^(pc>>8))&63;
     if(score[h] && last[h]==s && ++score[h])return;

@@ -288,6 +288,83 @@ def kernel_checks(runner, image, symbols):
     print(f"{len(cases)} fixed vs jit-v2 kernel cases matched")
 
 
+def copy_checks(runner, image, symbols):
+    """Compare complete stack, RAM, register and timing effects on both cores."""
+    cases = []
+    def fixture(name, code, ticks, value, dest=0x8301, model=0, hits=1):
+        guest = bytes.fromhex(code).ljust(32, b"\x76")
+        state = bytearray(52)
+        state[:12] = bytes.fromhex("0099 d083 77ff 0000 0000 8200")
+        state[6:8] = value.to_bytes(2, "big")
+        state[8:10] = dest.to_bytes(2, "big")
+        state[27] = 0xf9
+        data = bytearray((value+53*i) & 255 for i in range(512))
+        data[0:2] = value.to_bytes(2, "little")
+        data[0x1d0:0x1d4] = bytes.fromhex("1e99 1e99")
+        if name == "scan":
+            state[5] &= 0xfe
+        if name == "loop":
+            state[0:4] = bytes.fromhex("0859 d0c2")
+            state[5] &= 0xfe
+            state[11], state[26] = 0x40, value
+            state[6:8] = bytes(2)
+        if name.endswith("-irq"):
+            state[30] = 1
+        if name in ("clear", "clear-irq"):
+            state[22:24] = bytes.fromhex("0083")
+        if name in ("save", "clear", "clear-irq"):
+            state[1], state[3] = 0x19, 0xc2
+        budgets = (ticks-1, ticks) if name == "loop" else (9, 16, ticks-1, ticks, ticks+1, 257, 512)
+        edit = 1 if name == "mutate" else 2 if name.endswith("-irq") else 0
+        if edit == 2:
+            budgets = (ticks-1, ticks)
+        for budget in budgets:
+            expected = hits if budget >= ticks else 0
+            line = (f"{len(cases)} {model} 32 {edit} {jit.DEST} {budget} 32 0 0 "
+                    f"{state.hex()} {guest.hex()} {data.hex()}\n")
+            cases.append(((name, code, dest, value, budget), expected, line))
+    for n in range(2, 10):
+        for value in (0, n, n+1, 0xffff):
+            for dest in (0x8200, 0x8201, 0x8301):
+                for ret in (0, 1):
+                    fixture("copy", "eda0"*n+"c9"*ret, n*16+ret*10, value, dest, hits=1+ret)
+    for op in ("23", "2b"):
+        for value in (0, 1, 62, 63, 64, 0x7fff, 0x8000, 0xffff):
+            prefix = "2a0082"+op+"220082"
+            fixture("ret", prefix+"c9", 48, value)
+            for jump in ("da", "d2"):
+                fixture("counter", prefix+"eb213f00b7ed52"+jump+"1e99", 81, value)
+    for name in ("scan", "carry"):
+        for value in (0x1234, 0xfefe, 0x813a, 0xffff):
+            for delta in (0, 1):
+                fixture(name, "d8193a0082be28160e03b7ed42180f", 81, value, delta)
+    for n in (1, 4, 6, 12):
+        fixture("loop", "7ecd0018e61fed52d8193a0082be28070e03b7ed4218e9", 137+6*n, n, 1, hits=2)
+    for mask in ("9e", "c6"):
+        fixture("clear", "210082f37e3600fdcbff"+mask+"fbc9", 68, 0, model=5)
+    fixture("pop-irq", "f1fbc9", 24, 0, model=5, hits=0)
+    fixture("clear-irq", "210082f37e3600fdcbff9efbc9", 68, 0, model=5)
+    fixture("mutate", "eda0eda0eda0", 48, 7, hits=0)
+    fixture("alias", "eda0eda0eda0", 48, 0x76, 0x9902, hits=0)
+    fixture("cross", "eda0eda0eda0", 48, 0x7654, 0xbfff, hits=0)
+    fixture("pop", "f1fbc9", 24, 0, model=5)
+    fixture("save", "f3f5db09e6d9f1fbc9", 257, 0, model=5, hits=2)
+    def replay(mode):
+        proc = subprocess.run([runner, image, symbols, mode], text=True,
+                              stdout=subprocess.PIPE, timeout=90, check=True,
+                              input="".join(line for _, _, line in cases))
+        return [line.split() for line in proc.stdout.splitlines()]
+    compiled = 0
+    for (key, expected, _), a, b in zip(cases, replay("--plain"), replay("--kernels"), strict=True):
+        if key[0] == "save" and 57 <= key[-1] < 257:
+            expected = 1  # POP can still fuse when DI uses the fixed path.
+        if a[0] != b[0] or a[2] != b[2] or a[4:] != b[4:] or int(b[1]) != expected:
+            raise ValueError(f"{key}: expected {expected} hits, fixed {a[:4]} {a[4][:104]} "
+                             f"vs JIT {b[:4]} {b[4][:104]}")
+        compiled += int(b[1]) > 0
+    print(f"{len(cases)} copy, counter and stack cases matched, {compiled} accelerated")
+
+
 def bit_checks(runner, image, symbols):
     """Differential test the compiled BIT exits, including post-compile edits."""
     cases = []
@@ -386,6 +463,8 @@ def run(core, image, symbols, tmp):
         device_checks(runner, image, symbols)
         if "v2_sample" in sy:
             kernel_checks(runner, image, symbols)
+        if "_v2_ldi" in sy:
+            copy_checks(runner, image, symbols)
         if "_v2_bit_exit" in sy:
             bit_checks(runner, image, symbols)
     for bad, n, u in [("8910fd", 1, 1), ("d310fd", 1, 1), ("8110fc", 4, 1), ("1910fd", 8, 1),
