@@ -24,6 +24,7 @@ static unsigned heads,starts;
  * No desktop-generated machine code is injected on this path. */
 static unsigned device,reset_pc,sample,pool,done_pc,stage,room,change;
 static unsigned compare,model,latches,link_byte,reads;
+static unsigned linked,scale,leaf_push,shift;
 static unsigned bulk,tail,subword,push_af,pop_af,int_line,carry,scan,finish;
 static unsigned probe[4],hits,port,bit_exit,or_exit,resample;
 static uint64_t start,first,last;
@@ -94,6 +95,7 @@ static void next_case(void){
                     mem_poke_byte(0xd4b900+j,mem_peek_byte(SRC+0x1900+j));
                 word(wrb,0);word(wb,0);
                 word(dst+0x2d0,0x191e);
+                for(unsigned j=0;j<32;j++)mem_poke_byte(dst+0x3fd0+j,0xa5);
                 if(mem_peek_byte(G+1)==0x59){
                     word(wrb+3,0);word(wb+3,0);
                     unsigned length=mem_peek_byte(G+26);
@@ -103,6 +105,7 @@ static void next_case(void){
             }
         }
         port=mem_peek_byte(SRC+0x1901);
+        if(begin==32 && mode==5 && mem_peek_byte(G+1)==0x59)port=9;
         unsigned latch=mem_peek_byte(G+4);
         mem_poke_byte(latches+port,latch);
         mem_poke_byte(link_byte,latch);
@@ -133,7 +136,10 @@ static void result(void){
         printf("%u %u %u %llu ",id,hits,cpu.registers.HL&0xffffff,
                (unsigned long long)(now()-start));
         dump(G,52);dump(SRC+0x200,512);dump(dst+0x1ff,514);
-        if(begin==32)dump(SRC+0x1900,32);
+        if(begin==32){
+            dump(SRC+0x1900,32);
+            if(mode==5 && mem_peek_byte(G+1)==0x59)dump(dst+0x3fd0,32);
+        }
         dump(reads+4*port,4);putchar('\n');return;
     }
     printf("%u %llu %llu %u %u %u %u %u %u ",id,(unsigned long long)(now()-start),
@@ -194,7 +200,8 @@ void v2_observe(void){
         if(stage!=2)return;
         if(compare && begin){
             if(begin==32){
-                if(pc==bulk || pc==tail || pc==subword ||
+                if(pc==linked || pc==scale || pc==leaf_push || pc==shift ||
+                   pc==bulk || pc==tail || pc==subword ||
                    pc==push_af || pc==pop_af || pc==carry || pc==scan || pc==finish)hits++;
             }else if(pc==bit_exit || pc==or_exit)hits++;
         }else if(compare && (pc==pool || pc==probe[0] || pc==probe[1] ||
@@ -246,6 +253,10 @@ int main(int argc,char **argv){
         if(!strcmp(key,"_v2_finish"))finish=v;
         if(!strcmp(key,"_v2_carry"))carry=v;
         if(!strcmp(key,"_v2_compare"))scan=v;
+        if(!strcmp(key,"v2_link_call"))linked=v;
+        if(!strcmp(key,"_jit_pushpc"))leaf_push=v;
+        if(!strcmp(key,"_v2_shift"))shift=v;
+        if(!strcmp(key,"_v2_scale"))scale=v;
         if(!strcmp(key,"_v2_ldi"))bulk=v;
         if(!strcmp(key,"_v2_ret"))tail=v;
         if(!strcmp(key,"_jit_short_de"))subword=v;

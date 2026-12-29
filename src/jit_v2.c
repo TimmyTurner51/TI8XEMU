@@ -37,10 +37,17 @@ static uint8_t score[64];
  * slice and restore the original table on core or mapping changes. */
 extern uint8_t v2_input[],v2_test[],v2_ed[],v2_pop[],v2_di[],v2_ldi[],v2_ret[];
 extern uint8_t v2_gate[],v2_normal[],v2_carry[],v2_compare[],v2_step[],v2_loop[],v2_finish[];
+extern uint8_t v2_cd_source[],v2_call[],v2_scale[],v2_shift[];
+static uint8_t *cd_old;
 static uint8_t *input_old,*test_old,*ed_old,*pop_old,*di_old;
 static void install_kernels(void){
     if(input_old || ed_old)return;
     if(model==MCSE){
+        /* map_fetch also refreshes CALL on a bank switch. Change its
+         * source operand as well as the currently live entry. */
+        memcpy(&cd_old,v2_cd_source+1,3);
+        jit_ops[0xcd]=v2_call;
+        memcpy(v2_cd_source+1,&jit_ops[0xcd],3);
         pop_old=jit_ops[0xf1];jit_ops[0xf1]=v2_pop;
         di_old=jit_ops[0xf3];jit_ops[0xf3]=v2_di;
         test_old=jit_ops[0x3a];jit_ops[0x3a]=v2_test;
@@ -67,6 +74,10 @@ void jit_reset(void){
     while(used){
         Slot *s=&slots[--used];
         route(s->op,s->original);
+    }
+    if(cd_old){
+        memcpy(v2_cd_source+1,&cd_old,3);
+        jit_ops[0xcd]=cd_old;cd_old=NULL;
     }
     if(pop_old)jit_ops[0xf1]=pop_old;
     if(di_old)jit_ops[0xf3]=di_old;
@@ -120,7 +131,7 @@ static void mapped(unsigned page,const uint8_t *base,bool write){
 }
 static uint16_t word(const uint8_t *s){return s[0]|(uint16_t)s[1]<<8;}
 
-enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN, LDI_RUN, COUNTER, SCAN_WORD, READ_CLEAR };
+enum Kind { LOOP, STREAM, STRIDE, CLEAR_BIT, SUB_JP, DEC_SWAP, ALU_RUN, BIT_CHAIN, LDI_RUN, COUNTER, SCAN_WORD, READ_CLEAR, SHIFT_STACK };
 typedef struct {
     enum Kind kind;
     unsigned len,step;
@@ -172,6 +183,13 @@ static bool test_word(const uint8_t *s){
 }
 
 static bool decode(Plan *v,const uint8_t *s,unsigned page){
+    /* AND n / LD B,A / JR Z / LD A,D / RRA / RR E / DJNZ,
+     * then restore two stack words and branch on the outer count. */
+    static const uint8_t shift[]={0x47,0x28,6,0x7a,0x1f,0xcb,0x1b,0x10,0xfb,
+                                 0x7b,0xd1,0x59,0xc1,0x4b,0x10};
+    if(*s==0xe6 && s[1]<=7 && !memcmp(s+2,shift,sizeof shift)){
+        v->kind=SHIFT_STACK;v->len=18;return true;
+    }
     /* Load a latch and clear a bit in the same critical section.
      * Only immutable low ROM can embed both data operands. */
     if(*s==0x21 && !page && !g_wrbase[0] && model==MCSE &&
@@ -351,7 +369,7 @@ static void conditional(uint8_t op,uint16_t taken,uint16_t next,unsigned r,unsig
     retire(taken,r,t);
 }
 
-extern uint8_t v2_bit_exit[],v2_or_exit[];
+extern uint8_t v2_bit_exit[],v2_or_exit[],jit_spcheck[],jit_pushpc[];
 static void bit_exit(uint16_t target,unsigned ticks,unsigned refresh,unsigned branch){
     op(1,target);op(0x21,ticks|(refresh<<8));jump(branch,v2_bit_exit);
 }
@@ -367,7 +385,29 @@ static bool bit_chain(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c){
     if(!base || g_wrbase[page]!=base)return false;
     expect(off,index);expect(off+1,index>>8);
     mapped(page,base,false);
-    reserve(32*v->width+(v->gap?24:0));
+    /* A second taken JR can land on OR A / JP NZ / CALL / JR cc.
+     * Only follow immutable code in complete, read-only banks.
+     * The leaf must be a single indexed test returning via RET. */
+    const uint8_t *leaf=NULL,*callsite=NULL;
+    if(v->skip && page==2 && pc>=0x4000 && pc<0x7fc0 &&
+       !g_wrbase[1] && !g_wrbase[0] && g_rdbase[0]){
+        const uint8_t *second=s+6+v->skip;
+        if(bit_pair(second)==6 && second[5]<=16){
+            const uint8_t *q=second+6+second[5];
+            if(q[0]==0xb7 && q[1]==0xc2 && q[4]==0xcd &&
+               word(q+5)<0x3ffb && (q[7]&0xf7)==0x20){
+                const uint8_t *f=g_rdbase[0]+word(q+5);
+                uint16_t addr=index+(int8_t)f[2];
+                if(f[0]==*s && f[1]==0xcb && (f[3]&0xc7)==0x46 &&
+                   f[4]==0xc9 && (addr>>14)==page){
+                    callsite=q;leaf=f;
+                    mapped(0,g_rdbase[0],false);
+                    jump(0xcd,jit_spcheck);jump(0xda,miss);
+                }
+            }
+        }
+    }
+    reserve(leaf?137:32*v->width+(v->gap?24:0));
     byte(0xe1);
     unsigned t=0,r=0;
     for(unsigned i=0;i<v->width;i++){
@@ -395,6 +435,23 @@ static bool bit_chain(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c){
             bit_exit(pc+6,27,3,cc^8);
             pc+=6+v->skip;s+=6+v->skip;t=32;r=3;
             continue;
+        }
+        if(leaf && i==1){
+            /* Skipping the CALL via JP NZ leaves OR flags and the
+             * previous WZ. The call itself must leave a return word
+             * even though the matched leaf consumes it immediately. */
+            bit_exit(pc+6,59,6,cc^8);
+            BYTES(0xdd,0x7e,4,0xb7);
+            op(1,word(callsite+2));op(0x21,78|(8<<8));jump(0xc2,v2_or_exit);
+            uint16_t ret=pc+(callsite-s)+7;
+            op(0x11,ret);jump(0xcd,jit_pushpc);
+            addr=index+(int8_t)leaf[2];
+            BYTES(0xdd,0x36,5,0);
+            jump(0x3a,base+(addr&16383));byte(0xe6);byte(1<<((leaf[3]>>3)&7));
+            op(0x11,addr);
+            bit_exit(ret+2+(int8_t)callsite[8],137,13,callsite[7]==0x28?0xca:0xc2);
+            bit_exit(ret+2,132,13,0xc3);
+            return true;
         }
         if(call)bit_exit(pc+4,t+20,r+2,cc);
         else if(rel)bit_exit(pc+6+(int8_t)s[5],t+32,r+3,cc);
@@ -456,6 +513,12 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
         BYTES(0xdd,0x36,24);byte(addr);BYTES(0xdd,0x36,25);byte(addr>>8);
         jump(0x21,s+11);op(1,pc+12);jump(0xc3,v2_finish);return true;
     }
+    case SHIFT_STACK:
+        /* Leave IY negative even after the longest path. Both exits
+         * skip the dispatcher for the inner loop and the final DJNZ. */
+        reserve(s[1]?63+25*s[1]:69);byte(0xe1);
+        op(1,pc+18);op(0x21,(uint16_t)(pc+18+(int8_t)s[17]));
+        byte(0x3e);byte(s[1]);jump(0xc3,v2_shift);return true;
     case SCAN_WORD:{
         if(!g_rdbase[2])return false;
         /* If JR loops through LD A,(HL) and a tiny DEC HL leaf,
@@ -475,7 +538,9 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
             mapped(0,g_rdbase[0],false);mapped(3,g_wrbase[3],true);
             BYTES(0xdd,0x7e,3,0xfe,0xc1);jump(0xda,miss);
         }
-        reserve(n?137+6*n:81);byte(0xe1);
+        unsigned ticks=n?137+6*n:81;
+        reserve(ticks);byte(0xe1);
+        uint8_t *head=p;
         BYTES(0xdd,0xcb,5,0x46);jump(0xc2,v2_carry);
         jump(0x3a,g_rdbase[2]+(word(s+3)&16383));
         jump(0xcd,v2_compare);
@@ -486,7 +551,15 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
             BYTES(0xe6);byte(s[-3]);BYTES(0xdd,0x77,4);
             op(0x11,-n);BYTES(0x40,0x19,0xdd,0x56,8,0xdd,0x5e,9,0xb7);
             jump(0xcd,jit_short_de);
-            retire(pc,16+n,137+6*n);
+            /* The only store was to the guarded high stack. The
+             * immutable source and mappings remain valid. Re-enter
+             * after the guards only if a whole lap still fits. */
+            op(1,pc);
+            BYTES(0xd9,0x3e);byte(16+n);BYTES(0x82,0x57,0x0e);byte(ticks);
+            BYTES(0xfd,0x09,0xd9);
+            jump(0xda,jit_done);
+            seq(jit_lea,3);op(0x11,ticks-1);byte(0x19);
+            jump(0xd2,head);jump(0xc3,jit_next);
         }else{
             jump(0xcd,v2_step);
             retire(pc+15+(int8_t)s[14],10,81);
@@ -522,7 +595,7 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
            (pc>=0x4000 && ((addr-pc+1)&16383)<=v->len))return false;
         const uint8_t *ptr=base+(addr&16383);
         mapped(2,base,true);
-        reserve(v->len==8?48:81);byte(0xe1);
+        reserve(v->len==8?48:v->len==23?106:81);byte(0xe1);
         byte(0xed);jump(0x5b,ptr);
         BYTES(0x40);byte(s[3]==0x23?0x13:0x1b);
         jump(0x21,ptr);BYTES(0x73,0x23,0x72);
@@ -533,6 +606,15 @@ static bool translate(const Plan *v,const uint8_t *s,uint16_t pc,const Z80 *c,un
         BYTES(0xdd,0x7e,4,0xb7);
         op(0x21,word(s+9));jump(0xcd,jit_short_de);
         BYTES(0xdd,0xcb,5,0x46);
+        if(v->len==23){
+            /* Untaken JP reloads the just-written count, copies it
+             * to DE and enters ADD HL,HL. All operands are guarded. */
+            byte(s[14]==0xda?0xc2:0xca);uint8_t *taken=p;literal(0);
+            op(1,pc+23);jump(0x21,s+22);jump(0xc3,v2_scale);
+            if(overflow)return false;
+            memcpy(taken,&p,3);
+            retire(word(s+15),9,81);return true;
+        }
         conditional(s[14]==0xda?0xc2:0xca,word(s+15),pc+17,9,81,81);return true;
     }
     case SUB_JP:
@@ -654,7 +736,12 @@ void jit_sample(const Z80 *c,int slice){
         learn_low(pc);return;
     }
     unsigned back=0;
-    if((*s&0xdf)==0xdd && s[1]==0xcb){
+    if(page>=2 && (*s==0x1f || *s==0xd1 || *s==0x7b || *s==0x47 ||
+                   *s==0x28 || *s==0x59 || *s==0xc1 || *s==0x4b)){
+        unsigned k=*s==0x1f?6:*s==0xd1?12:*s==0x7b?11:*s==0x47?2:
+                   *s==0x28?3:*s==0x59?13:*s==0xc1?14:15;
+        if(s[-(int)k]==0xe6 && s[2-(int)k]==0x47)back=k;
+    }else if((*s&0xdf)==0xdd && s[1]==0xcb){
         /* A sample may land in any pair. Recover the earliest adjacent
          * pair without reading before this physical page. */
         const uint8_t *start=s;
@@ -714,6 +801,9 @@ void jit_sample(const Z80 *c,int slice){
     if((*s&0xdf)==0xdd){
         if(!bit_plan(&v,s,16384-(pc&16383),c))return;
     }else if(!decode(&v,s,page))return;
+    if(v.kind==COUNTER && v.len==17 && (pc&16383)<=16384-26 &&
+       s[17]==0x2a && word(s+18)==word(s+1) && s[20]==0x54 &&
+       s[21]==0x5d && s[22]==0x29)v.len=23;
     last[h]=s;score[h]=1;
     publish(&v,s,pc,c,slice);
 }

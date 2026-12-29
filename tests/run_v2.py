@@ -301,6 +301,16 @@ def copy_checks(runner, image, symbols):
         data = bytearray((value+53*i) & 255 for i in range(512))
         data[0:2] = value.to_bytes(2, "little")
         data[0x1d0:0x1d4] = bytes.fromhex("1e99 1e99")
+        if name in ("call", "redirect", "leaf"):
+            state[1], state[3] = 0x59, 0xc2
+            state[22:24] = bytes.fromhex("0083")
+        if name in ("leaf", "redirect"):
+            state[2:4] = bytes.fromhex("f0ff")
+            state[4] = value >> 3
+            data[256:259] = bytes((value & 1, (value >> 1) & 1, (value >> 2) & 1))
+        if name == "shift":
+            state[4] = value & 255
+            data[0x1d3] = value >> 8
         if name == "scan":
             state[5] &= 0xfe
         if name == "loop":
@@ -314,12 +324,16 @@ def copy_checks(runner, image, symbols):
             state[22:24] = bytes.fromhex("0083")
         if name in ("save", "clear", "clear-irq"):
             state[1], state[3] = 0x19, 0xc2
-        budgets = (ticks-1, ticks) if name == "loop" else (9, 16, ticks-1, ticks, ticks+1, 257, 512)
+        budgets = (ticks-1, ticks, 2*ticks-1, 2*ticks) if name == "loop" else (9, 16, ticks-1, ticks, ticks+1, 257, 512)
         edit = 1 if name == "mutate" else 2 if name.endswith("-irq") else 0
+        if name in ("call", "redirect"):
+            budgets = (512, 1024)
         if edit == 2:
             budgets = (ticks-1, ticks)
         for budget in budgets:
             expected = hits if budget >= ticks else 0
+            if name == "loop" and budget == 2*ticks:
+                expected = 4
             line = (f"{len(cases)} {model} 32 {edit} {jit.DEST} {budget} 32 0 0 "
                     f"{state.hex()} {guest.hex()} {data.hex()}\n")
             cases.append(((name, code, dest, value, budget), expected, line))
@@ -342,6 +356,36 @@ def copy_checks(runner, image, symbols):
         fixture("loop", "7ecd0018e61fed52d8193a0082be28070e03b7ed4218e9", 137+6*n, n, 1, hits=2)
     for mask in ("9e", "c6"):
         fixture("clear", "210082f37e3600fdcbff"+mask+"fbc9", 68, 0, model=5)
+    if "_v2_scale" in Path(symbols).read_text():
+        # JP Z into CALL followed by an indexed test. Both banks
+        # intentionally share a physical page in these fixtures.
+        for value in (0, 0x100, 1, 0xffff):
+            for cc in ("ca", "c2"):
+                taken = (value & 255 == 0) == (cc == "ca")
+                fixture("call", "3a0082b7"+cc+"085976cd1019fdcb004676"
+                        "0000f3f5db09e6d9f1fbc9", 512, value, model=5,
+                        hits=3 if taken else 0)
+        # The callee overwrites the return address. The new PC at
+        # 591E skips the indexed continuation at the original return.
+        fixture("redirect", "cd1019fdcb004676" + "76"*8 +
+                "211e59e3f5f1fbc9", 512, 0, model=5, hits=2)
+        for value in range(16):
+            for cc in ("20", "28"):
+                fixture("leaf", "fdcb0046280176fdcb0146280176b7c21e59"
+                        "cd1819"+cc+"0676fdcb0246c9", 137, value, model=5,
+                        hits=int(value & 11 == 0))
+        for value in (0, 62, 63, 0x7fff, 0xfffe, 0xffff):
+            for cc in ("da", "d2"):
+                taken = (((value+1) & 65535) > 63) == (cc == "da")
+                fixture("scale", "2a008223220082eb213f00b7ed52"+cc+
+                        "1e992a0082545d291929", 106, value, hits=1 if taken else 2)
+    if "_v2_shift" in Path(symbols).read_text():
+        for mask in (0, 1, 3, 7):
+            for count in range(8):
+                for outer in (0, 1, 2):
+                    for pair in (0x0000, 0x815b, 0x7ffe):
+                        fixture("shift", f"e6{mask:02x}4728067a1fcb1b10fb7bd159c14b1005",
+                                63+25*mask if mask else 69, (outer << 8) | count, pair)
     fixture("pop-irq", "f1fbc9", 24, 0, model=5, hits=0)
     fixture("clear-irq", "210082f37e3600fdcbff9efbc9", 68, 0, model=5)
     fixture("mutate", "eda0eda0eda0", 48, 7, hits=0)

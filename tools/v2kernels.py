@@ -2,6 +2,73 @@
 
 
 def kernels(emit):
+    # BC and HL are the fall-through and taken PCs. The mask is
+    # bounded by seven, so the complete variable loop fits the guard.
+    # RRA takes carry from AND, then from RR E on subsequent trips.
+    emit('public _v2_shift','_v2_shift:','push hl','push bc','and (ix+4)',
+         'jr z,v2_shift_zero','ld b,a','ld de,25','ld d,a','mlt de',
+         'add iy,de','add a,a','add a,a','add a,10',
+         'exx','add a,d','ld d,a','ld c,57','add iy,bc','exx',
+         'ld e,(ix+9)','or a','ld a,(ix+8)',
+         'v2_spin:','rra','rr e','djnz v2_spin',
+         'ld a,e','ld (ix+4),a','call cold_flags','jr v2_unstack',
+         'v2_shift_zero:','ld (ix+5),$54','ld a,(ix+9)','ld (ix+4),a',
+         'exx','ld a,9','add a,d','ld d,a','ld c,63','add iy,bc','exx',
+         'v2_unstack:','call stack_pop','ld (ix+8),d',
+         'ld a,(ix+7)','ld (ix+9),a','call stack_pop','dec d','ld (ix+6),d',
+         'pop bc','pop hl','jp z,next_op','ld c,l','ld b,h',
+         'exx','ld c,5','add iy,bc','exx','jp next_op')
+
+    # Keep the counter's untaken edge inside native code. BC is
+    # already past ADD HL,HL. Its handler owns the next time charge.
+    emit('public _v2_scale','_v2_scale:',
+         'ld a,(ix+8)','ld (ix+10),a','ld a,(ix+9)','ld (ix+11),a',
+         'exx','ld a,12','add a,d','ld d,a','ld c,105','add iy,bc',
+         'exx','jp op_29')
+
+    # CSE CALL with an indexed continuation. Read both opcodes live,
+    # preserve the DEC A device exit and use ordinary stack semantics.
+    # Calls with a tight budget use the existing dispatcher instead.
+    emit('public _v2_call','_v2_call:','exx','v2_cd_body:',
+         'ld a,iyh','inc a','jp z,direct_cd',
+         'inc hl','inc hl','inc hl','ld a,(hl)','dec hl','dec hl','dec hl',
+         'cp $3D','jp z,fallback','cp $FD','jp nz,direct_cd',
+         'ld a,(ix+3)','cp $C1','jp c,direct_cd',
+         'ld de,0','inc hl','ld e,(hl)','inc hl','ld d,(hl)','dec hl','dec hl',
+         'ld a,d','cp $3F','jp nc,direct_cd',
+         'push hl','ld hl,(low_fetch+1)','add hl,de','ld a,(hl)',
+         'cp $21','jr z,v2_link_call','or a','jr nz,v2_cd_miss',
+         'inc hl','ld a,(hl)','or a','jr nz,v2_cd_miss','inc hl',
+         'ld a,(hl)','cp $F3','jr z,v2_link_call',
+         'v2_cd_miss:','pop hl','jp direct_cd',
+         'v2_link_call:','pop hl','inc bc','inc bc',
+         # Use the aligned word shortcut only when both bytes are
+         # inside the page. Keep the live target in DE across the push.
+         'ld a,(ix+3)','inc a','jr nz,v2_push_slow',
+         'ld hl,(top_write_val)','ld a,h','or a','jr z,v2_push_slow',
+         'ld a,(ix+2)','sub 2','jr c,v2_push_slow',
+         'ld (ix+2),a','ld l,a','ld (hl),c','inc hl','ld (hl),b',
+         'ld b,d','ld c,e','jr v2_called',
+         'v2_push_slow:','push de','ld h,b','ld l,c','call stack_push_hl','pop bc',
+         'v2_called:','ld hl,(low_fetch+1)','add hl,bc','ld a,(hl)','inc bc',
+         'exx','inc d','ld c,17','add iy,bc','or a','jr z,v2_link_nops',
+         'ld hl,(ops+3*$21)','jp (hl)',
+         'v2_link_nops:','inc d','inc d','ld c,8','add iy,bc',
+         'exx','inc bc','inc bc','inc hl','inc hl','exx','jp _v2_di')
+
+    # Resolve the actual popped PC, including a modified return word.
+    # Never retain a native pointer across a stack change or a remap.
+    emit('v2_link_return:','ld a,(ix+3)','inc a','jr nz,v2_pop_slow',
+         'ld a,(ret_top_read)','cp $21','jr nz,v2_pop_slow',
+         'ld hl,(ret_top_read+1)','ld l,(ix+2)','ld a,l','add a,2',
+         'jr c,v2_pop_slow','ld (ix+2),a','ld c,(hl)','inc hl','ld b,(hl)',
+         'jr v2_popped','v2_pop_slow:','call ordinary_pop','ld b,d','ld c,e','v2_popped:',
+         'exx','inc d','ld c,10','add iy,bc','exx','jp c,finished',
+         'ld a,b','sub $40','cp $3F','jp nc,next_op',
+         'ld a,(bank_fetch)','cp $21','jp nz,next_op',
+         'ld hl,(bank_fetch+1)','add hl,bc','ld a,(hl)','cp $FD','jr z,v2_ret_fd',
+         'jp next_op','v2_ret_fd:','inc bc','exx','ld hl,(ops+3*$FD)','jp (hl)')
+
     # The carry exit performs a real conditional return. On the other
     # two paths the ADD flags die at CP. DE retains the summed address.
     emit('public _v2_carry','_v2_carry:','jp ret_cc_take',
@@ -27,7 +94,7 @@ def kernels(emit):
     emit('public _v2_finish','_v2_finish:','xor a','ld (ix+28),a','ld (ix+29),a',
          'exx','ld a,6','add a,d','ld d,a','ld c,54','add iy,bc','exx',
          'ld a,(_g_int_line)','or a','jp nz,do_ei','ld (ix+28),1','ld (ix+29),1',
-         'exx','inc d','ld c,4','add iy,bc','exx','jp op_c9')
+         'exx','inc d','ld c,4','add iy,bc','exx','jp v2_link_return')
 
     # Sampled LDIs share one mapped copy. BC is the run length,
     # independent of the guest counter (which may wrap through zero).
@@ -55,7 +122,7 @@ def kernels(emit):
          'push hl','lea hl,iy','ld de,23','add hl,de','pop hl','jr nc,_v2_restore','jr v2_pop_miss',
          '_v2_restore:','call stack_pop','ld (ix+4),d','ld (ix+5),e',
          'ld (ix+28),1','ld (ix+29),1','exx','inc d','inc d',
-         'ld c,14','add iy,bc','exx','jp op_c9',
+         'ld c,14','add iy,bc','exx','jp v2_link_return',
          'v2_pop_miss:','dec hl','jp op_f1')
 
     # DI / PUSH AF followed by IN n. The push cannot alias the
@@ -129,7 +196,13 @@ def kernels(emit):
          'cp $CA','jr z,v2_jz','cp $C2','jr z,v2_jnz','jp v2_materialize',
          'v2_jz:','ld a,e','or a','jr z,v2_absolute','jr v2_advance',
          'v2_jnz:','ld a,e','or a','jr z,v2_advance',
-         'v2_absolute:','inc hl','ld c,(hl)','inc hl','ld b,(hl)','jr v2_abs_done',
+         'v2_absolute:','inc hl','ld c,(hl)','inc hl','ld b,(hl)',
+         'ld a,d','or e','jr nz,v2_abs_done',
+         # OR A tested zero. The JP destination can itself start a CALL.
+         'ld (ix+5),$44','exx','inc d','ld c,10','add iy,bc','exx',
+         'ld a,b','sub $40','cp $3F','jp nc,next_op',
+         'ld hl,(bank_fetch+1)','add hl,bc','ld a,(hl)','cp $CD','jp nz,next_op',
+         'inc bc','jp v2_cd_body',
          'v2_advance:','inc bc','inc bc','inc bc','v2_abs_done:','ld a,10','jp v2_edge',
          'v2_z:','ld a,e','or a','jr z,v2_relative','jr v2_skip',
          'v2_nz:','ld a,e','or a','jr z,v2_skip',
@@ -146,15 +219,23 @@ def kernels(emit):
          # A second test after an untaken relative branch often skips
          # a conditional call. Retain Z and carry in the native path.
          # If BIT will clear Z, let the normal CALL handler see it.
-         'inc hl','inc hl','ld a,(hl)','cp $CB','jr nz,v2_short',
-         'inc hl','ld a,(hl)','and $C7','cp $47','jr nz,v2_short',
+         'inc hl','inc hl','ld a,(hl)','cp $CB','jp nz,v2_short',
+         'inc hl','ld a,(hl)','and $C7','cp $47','jp nz,v2_short',
          'ld a,(hl)','dec a','inc hl','ld l,(hl)','ld h,a',
-         'ld a,l','cp $C4','jr nz,v2_short',
+         'ld a,l','cp $C4','jp nz,v2_short',
          'ld a,h','exx','ld c,a','ld hl,bit_table','add hl,bc',
-         'ld a,(hl)','exx','and e','jr nz,v2_short',
+         'ld a,(hl)','exx','and e','jp nz,v2_short',
          'ld a,e','and $28','or $54','ld (ix+5),a',
          'ld hl,5','add hl,bc','ld b,h','ld c,l',
-         'exx','ld a,4','add a,d','ld d,a','ld c,25','add iy,bc','exx','jp next_op',
+         'exx','ld a,4','add a,d','ld d,a','ld c,25','add iy,bc','exx',
+         # The branch behind the skipped CALL may return to POP AF.
+         # The original AND reserved at least 257 ticks at entry.
+         'ld a,b','cp $3F','jp nc,next_op','ld hl,(low_fetch+1)','add hl,bc',
+         'ld a,(hl)','cp $18','jp nz,next_op','inc hl','ld a,(hl)',
+         'inc bc','inc bc','ld l,a','add a,a','sbc a,a','ld h,a','add.sis hl,bc',
+         'ld c,l','ld b,h','exx','inc d','ld c,12','add iy,bc','exx',
+         'ld a,b','cp $3F','jp nc,next_op','ld hl,(low_fetch+1)','add hl,bc',
+         'ld a,(hl)','cp $F1','jp nz,next_op','inc bc','exx','jp _v2_pop',
          'v2_short:','ld a,7',
          'v2_edge:','exx','inc d','ld c,a','add iy,bc','exx',
          'v2_materialize:','ld a,e','or a','push af','pop hl','xor l','and $28',
